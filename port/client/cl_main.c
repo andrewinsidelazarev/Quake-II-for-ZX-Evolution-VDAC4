@@ -400,6 +400,8 @@ void CL_Drop (void)
 		return;
 	if (cls.state == ca_disconnected)
 		return;
+	SCR_TitleEnd ();		// порт VDAC4: загрузка сорвалась — консоль должна быть видна (SV_InitGame при
+						// запуске тоже зовёт CL_Drop, но ещё без подключения — тогда стартовый экран остаётся)
 
 	CL_Disconnect ();
 
@@ -1806,6 +1808,8 @@ void CL_Init (void)
 	CDAudio_Init ();
 	CL_InitLocal ();
 	IN_Init ();
+
+	SCR_TitleBegin ();		// порт VDAC4: стартовый экран (scr_title) — до первой карты
 
 //	Cbuf_AddText ("exec autoexec.cfg\n");
 	FS_ExecAutoexec ();

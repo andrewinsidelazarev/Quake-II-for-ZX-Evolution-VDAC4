@@ -71,19 +71,115 @@ qboolean VID_GetModeInfo (int *width, int *height, int mode)
 	return true;
 }
 
-/* меню видео у id выбирает библиотеку и режим — здесь выбирать нечего */
+/*
+ * МЕНЮ «VIDEO» (29.11.2026)
+ *   У id оно выбирает библиотеку рендера и режим экрана (win32/vid_menu.c) — здесь выбирать нечего, и меню было
+ *   пустым: ничего не рисовало и не брало ни одной клавиши, даже Esc. На плате это выглядело зависанием: Enter на
+ *   пункте VIDEO — главное меню пропадает, кадр стоит (игра на паузе), выйти нельзя (журналы board_log_game3, 4,
+ *   card1: Enter, три «вниз», Enter — и дальше клавиши идут в пустоту).
+ *   Теперь — обычное меню id (qmenu.c): ползунок размера экрана (viewsize, как у id), строка о режиме и «назад»;
+ *   Esc — назад в главное меню. Яркости (vid_gamma) нет: палитра уходит в ядро один раз, в SETUP (bz_front.c).
+ */
+#include "../../port/client/qmenu.h"
+
+void M_PopMenu (void);              /* client/menu.c */
+
+static menuframework_s vm_menu;
+static menuslider_s    vm_size;
+static menuseparator_s vm_mode;
+static menuaction_s    vm_back;
+static char            vm_mode_text[40];
+
+static void vm_size_changed (void *s)
+{
+	Cvar_SetValue ("viewsize", ((menuslider_s *)s)->curvalue * 10);
+}
+
+static void vm_back_chosen (void *unused)
+{
+	(void)unused;
+	M_PopMenu ();
+}
+
 void VID_MenuInit (void)
 {
+	cvar_t *size = Cvar_Get ("viewsize", "100", CVAR_ARCHIVE);
+
+	memset (&vm_menu, 0, sizeof(vm_menu));
+	vm_menu.x = (int)(viddef.width * 0.50f);
+	vm_menu.nitems = 0;
+
+	vm_size.generic.type = MTYPE_SLIDER;
+	vm_size.generic.x = 0;
+	vm_size.generic.y = 0;
+	vm_size.generic.name = "screen size";
+	vm_size.generic.callback = vm_size_changed;
+	vm_size.minvalue = 4;
+	vm_size.maxvalue = 10;
+	vm_size.curvalue = size->value / 10;
+
+	snprintf (vm_mode_text, sizeof(vm_mode_text), "%dx%d, HDMI 720p", viddef.width, viddef.height);
+	vm_mode.generic.type = MTYPE_SEPARATOR;
+	vm_mode.generic.x = 0;
+	vm_mode.generic.y = 20;
+	vm_mode.generic.name = vm_mode_text;
+
+	vm_back.generic.type = MTYPE_ACTION;
+	vm_back.generic.x = 0;
+	vm_back.generic.y = 40;
+	vm_back.generic.name = "back";
+	vm_back.generic.callback = vm_back_chosen;
+
+	Menu_AddItem (&vm_menu, &vm_size);
+	Menu_AddItem (&vm_menu, &vm_mode);
+	Menu_AddItem (&vm_menu, &vm_back);
+	Menu_Center (&vm_menu);
+	vm_menu.x -= 8;
 }
 
 void VID_MenuDraw (void)
 {
+	int w, h;
+
+	re.DrawGetPicSize (&w, &h, "m_banner_video");
+	re.DrawPic (viddef.width / 2 - w / 2, viddef.height / 2 - 110, "m_banner_video");
+	Menu_AdjustCursor (&vm_menu, 1);
+	Menu_Draw (&vm_menu);
 }
 
 const char *VID_MenuKey (int k)
 {
-	(void)k;
-	return NULL;
+	static const char *sound = "misc/menu1.wav";
+
+	switch (k)
+	{
+	case K_ESCAPE:
+		M_PopMenu ();
+		return NULL;
+	case K_KP_UPARROW:
+	case K_UPARROW:
+		vm_menu.cursor--;
+		Menu_AdjustCursor (&vm_menu, -1);
+		break;
+	case K_KP_DOWNARROW:
+	case K_DOWNARROW:
+		vm_menu.cursor++;
+		Menu_AdjustCursor (&vm_menu, 1);
+		break;
+	case K_KP_LEFTARROW:
+	case K_LEFTARROW:
+		Menu_SlideItem (&vm_menu, -1);
+		break;
+	case K_KP_RIGHTARROW:
+	case K_RIGHTARROW:
+		Menu_SlideItem (&vm_menu, 1);
+		break;
+	case K_KP_ENTER:
+	case K_ENTER:
+		Menu_SelectItem (&vm_menu);
+		break;
+	}
+	return sound;
 }
 
 void VID_Init (void)

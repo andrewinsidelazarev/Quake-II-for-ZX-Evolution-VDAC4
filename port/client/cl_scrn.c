@@ -421,6 +421,7 @@ void SCR_Init (void)
 	scr_graphshift = Cvar_Get ("graphshift", "0", 0);
 	scr_drawall = Cvar_Get ("scr_drawall", "0", 0);
 	scr_loadbar = Cvar_Get ("scr_loadbar", "1", 0);	// порт VDAC4: полоса загрузки под LOADING
+	scr_title = Cvar_Get ("scr_title", "0", 0);		// порт VDAC4: стартовый экран (ESP: 1)
 
 //
 // register our commands
@@ -574,6 +575,18 @@ void SCR_DrawConsole (void)
 ================
 */
 cvar_t		*scr_loadbar;
+/*
+Стартовый экран (порт VDAC4, 28.11.2026; пользователь: «нужно делать стартовый экран с прогресс-баром»).
+У id первая карта (демо при запуске) грузится без плашки: клиент ещё не подключён, на экране — консоль.
+На ESP с карты Evo это минута-две. С scr_title 1 от конца CL_Init (SCR_TitleBegin) до первой показанной карты
+вместо этого рисуется стартовый экран с полосой загрузки (с 29.11.2026 — картинка zxtitle, та же, что у
+запускателя Z80 до включения ядра: SCR_DrawTitleBack). Плашка поднимается и без подключения, доля полосы
+между загрузками не сбрасывается (первой идёт заставка idlog.cin — её в pak нет — потом карта демо).
+Снимается, когда карта загружена или пошла заставка (SCR_EndLoadingPlaque), и при срыве загрузки (CL_Drop).
+*/
+cvar_t		*scr_title;
+static int		ls_title;			// 1 — стартовый экран
+static int		ls_title_ready;		// 1 — можно рисовать (SCR_TitleReady: на ESP — после области уровня)
 
 // доли — по плате (board_log16, флешка, две смены уровня по ~19–20 с: карта ~5, звуки 4,8–6,1, мир 4,6–6,4,
 // модели 2,2–4,0, остальное 0,4–0,7 с) и Unreal NG (карта Evo, 132 с) — близки
@@ -602,14 +615,58 @@ static int SCR_LoadingBarChars (int w)
 	return n < 3 ? 3 : n;
 }
 
+// рельс стартового экрана, знаков: 24 (192 точки); при ASPECT 4:3 (scr_title 2) — 18: экран Z80 тогда на 3/4
+// ширины, и его рельс (тот же, что на 16:9) на экране короче на четверть
+#define LB_TITLE_CHARS	(scr_title->value == 2 ? 18 : 24)
+#define LB_TITLE_Z80	(1.0f / 3)	// первую треть прорези закрашивает запускатель Z80 (передача ядра, ELF, данных)
+
+/*
+Стартовый экран: фон — картинка pics/zxtitle.pcx 424×240 (на ESP — файл данных ZXTITLE.PCX рядом с pak; делает
+tools/package.py из assets/tittle+.png), та же, что у запускателя Z80 до включения ядра (TS-Conf 256 цветов
+360×288, 29.11.2026: «до включения ядра и после отличаться не должны»). scr_title 1 — на всю ширину (Tang
+растягивает TS-Config на 16:9), 2 — 320 точек в середине (ASPECT 4:3). Полоса — прежняя (ползунок Q2 под
+картинкой); Z80 рисует её же в тех же точках экрана (package.py). Картинки нет — conback по высоте экрана.
+*/
+static void SCR_DrawTitleBack (int *bx, int *by, int *n)
+{
+	int	pw = viddef.width, px = 0, cw, ch, w;
+
+	re.DrawFill (0, 0, viddef.width, viddef.height, 0);
+	if (scr_title->value == 2)
+	{
+		pw = viddef.height * 4 / 3;
+		px = (viddef.width - pw) / 2;
+	}
+	re.DrawGetPicSize (&cw, &ch, "zxtitle");
+	if (cw > 0 && ch > 0)
+		re.DrawStretchPic (px, 0, pw, viddef.height, "zxtitle");
+	else
+	{
+		re.DrawGetPicSize (&cw, &ch, "conback");
+		if (cw > 0 && ch > 0)
+		{
+			w = cw * viddef.height / ch;
+			re.DrawStretchPic ((viddef.width - w) / 2, 0, w, viddef.height, "conback");
+		}
+	}
+	*n = LB_TITLE_CHARS;
+	*bx = (viddef.width - 8 * *n) / 2;
+	*by = viddef.height - 28;
+}
+
 static void SCR_DrawLoadingBar (int fill, int w, int h)
 {
 	int	x = (viddef.width - w) / 2, y = (viddef.height - h) / 2;
 	int	n = SCR_LoadingBarChars (w), bx = (viddef.width - 8 * n) / 2, by = y + h + 3, i;
 
 	re.BeginFrame (0);
-	re.DrawFill (0, 0, viddef.width, viddef.height, 0);		// чёрный
-	re.DrawPic (x, y, "loading");
+	if (ls_title)
+		SCR_DrawTitleBack (&bx, &by, &n);
+	else
+	{
+		re.DrawFill (0, 0, viddef.width, viddef.height, 0);		// чёрный
+		re.DrawPic (x, y, "loading");
+	}
 	re.DrawChar (bx, by, 128);
 	for (i = 1; i < n - 1; i++)
 		re.DrawChar (bx + 8 * i, by, 129);
@@ -638,13 +695,16 @@ void SCR_LoadingProgress (int stage, int done, int total)
 		f += ls_weight[stage] * (done < total ? done : total) / total;
 	if (f > ls_frac)
 		ls_frac = f;
-	if (!scr_loadbar->value || !cls.disable_screen)
+	if (!scr_loadbar->value || (!cls.disable_screen && !ls_title))
 		return;
+	if (ls_title && !ls_title_ready)
+		return;				// стартовый экран: кадры — только после SCR_TitleReady
 	re.DrawGetPicSize (&w, &h, "loading");
 	if (w < 3)
 		return;
-	i = 8 * SCR_LoadingBarChars (w) - 2 * LB_SLOT_X;		// длина прорези рельса
-	fill = (int)(ls_frac * i);
+	i = 8 * (ls_title ? LB_TITLE_CHARS : SCR_LoadingBarChars (w)) - 2 * LB_SLOT_X;		// длина прорези рельса
+	// стартовый экран: полоса продолжает ту, что закрасил запускатель Z80 (первая треть)
+	fill = (int)(i * (ls_title ? LB_TITLE_Z80 + (1.0f - LB_TITLE_Z80) * ls_frac : ls_frac));
 	if (fill > i)
 		fill = i;
 	if (fill == ls_drawn || (ls_drawn >= 0 && now - ls_draw_ms < 100))
@@ -671,6 +731,17 @@ void SCR_BeginLoadingPlaque (void)
 	S_StopAllSounds ();
 	cl.sound_prepped = false;		// don't play ambients
 	CDAudio_Stop ();
+	if (ls_title)
+	{
+		// стартовый экран: плашка — и без подключения (первая карта), доля полосы не сбрасывается
+		cls.disable_screen = Sys_Milliseconds ();
+		cls.disable_servercount = cl.servercount;
+		ls_on = 1;
+		ls_stage = LS_MAP;
+		ls_time[LS_MAP] = Sys_Milliseconds ();
+		SCR_LoadingProgress (LS_MAP, 0, 1);
+		return;
+	}
 	if (cls.disable_screen)
 		return;
 	if (developer->value)
@@ -714,8 +785,56 @@ void SCR_EndLoadingPlaque (void)
 		            ls_time[LS_N] - ls_time[LS_REST]);
 		ls_on = 0;
 	}
+	if (ls_title && (cl.refresh_prepped || cl.cinematictime > 0))
+		ls_title = 0;			// карта загружена или пошла заставка — стартовый экран снят
 	cls.disable_screen = 0;
 	Con_ClearNotify ();
+}
+
+/*
+================
+SCR_TitleBegin / SCR_TitleEnd — стартовый экран (порт VDAC4, см. scr_title)
+================
+*/
+void SCR_TitleBegin (void)
+{
+	if (!scr_title->value)
+		return;
+	// первый кадр — не здесь, а в начале загрузки первой карты (SCR_BeginLoadingPlaque): кадр заводит буферы
+	// команд и грузит картинки, а на ESP до первой карты сначала берётся область уровня, потом буферы
+	// (q2_app.c) — кадр отсюда раздробил бы кучу (Unreal NG: область уровня меньше на 128 КБ, demo1 не влезла)
+	ls_title = 1;
+	ls_frac = 0;
+	ls_drawn = -1;
+	ls_stage = LS_MAP;
+}
+
+void SCR_TitleEnd (void)
+{
+	ls_title = 0;
+}
+
+/* Стартовый экран можно рисовать. Конец Qcommon_Init сам начинает первую загрузку (d1 → заставка idlog.cin) — а
+   ESP берёт область уровня и буферы команд только после Qcommon_Init (q2_app.c): кадр раньше раздробил бы кучу
+   (Unreal NG 28.11: область уровня меньше на 128 КБ, demo1 не влезла). Поэтому до этого вызова кадров нет. */
+void SCR_TitleReady (void)
+{
+	int	on = ls_on;
+
+	ls_title_ready = 1;
+	if (!ls_title)
+		return;
+	ls_drawn = -1;				// первый кадр — сразу
+	ls_on = 1;
+	SCR_LoadingProgress (ls_stage, 0, 0);
+	ls_on = on;
+}
+
+/* ESP (q2_app.c, 29.11.2026): загрузить картинку стартового экрана до первого кадра — память по шагам в журнал */
+void SCR_TitlePreload (void)
+{
+	if (ls_title)
+		re.RegisterPic ("zxtitle");
 }
 
 /*
@@ -1415,6 +1534,16 @@ void SCR_UpdateScreen (void)
 
 	if (!scr_initialized || !con.initialized)
 		return;				// not initialized yet
+
+	// порт VDAC4: стартовый экран и между загрузками первой карты (консоль под ним не видна)
+	if (ls_title && cl.cinematictime <= 0)
+	{
+		ls_drawn = -1;
+		ls_on = 1;
+		SCR_LoadingProgress (ls_stage, 0, 0);
+		ls_on = 0;
+		return;
+	}
 
 	/*
 	** range check cl_camera_separation so we don't inadvertently fry someone's

@@ -1110,6 +1110,26 @@ int		z_count, z_bytes;
 Z_Free
 ========================
 */
+/*
+Порт VDAC4 (28.11.2026; Unreal NG: «новая игра» из демо — «malloc: no memory for 713616 bytes»). Объекты игры
+(g_edicts: maxentities × 875 байт, ~700 КБ одним куском) игра берёт в InitGame и отдаёт в ShutdownGame — при
+каждой новой игре и загрузке сохранения. Между ними в куче ESP лежат модели прошлой карты, и 700 КБ подряд уже не
+находится. Поэтому большой освобождённый блок (от Z_KEEP_MIN) не отдаётся куче, а придерживается: следующий запрос
+того же размера получает его же. Запрос другого размера от Z_KEEP_MIN отпускает его; кучу ESP он отдаёт и сам,
+когда ей не хватило (Z_ReleaseKept из q2_mem_reclaim, esp/main/compat.c).
+*/
+#define Z_KEEP_MIN	(256 * 1024)
+static zhead_t	*z_kept;		// придержанный блок (вне цепочки зоны и счётчиков)
+
+int Z_ReleaseKept (void)
+{
+	if (!z_kept)
+		return 0;
+	free (z_kept);
+	z_kept = NULL;
+	return 1;
+}
+
 void Z_Free (void *ptr)
 {
 	zhead_t	*z;
@@ -1124,6 +1144,11 @@ void Z_Free (void *ptr)
 
 	z_count--;
 	z_bytes -= z->size;
+	if (z->size >= Z_KEEP_MIN && !z_kept)
+	{
+		z_kept = z;			// порт VDAC4: придержать для такого же запроса
+		return;
+	}
 	free (z);
 }
 
@@ -1165,7 +1190,17 @@ void *Z_TagMalloc (int size, int tag)
 	zhead_t	*z;
 	
 	size = size + sizeof(zhead_t);
-	z = malloc(size);
+	if (z_kept && z_kept->size == size)
+	{
+		z = z_kept;			// порт VDAC4: тот же блок, что был отдан
+		z_kept = NULL;
+	}
+	else
+	{
+		if (size >= Z_KEEP_MIN)
+			Z_ReleaseKept ();
+		z = malloc(size);
+	}
 	if (!z)
 		Com_Error (ERR_FATAL, "Z_Malloc: failed on allocation of %i bytes",size);
 	memset (z, 0, size);

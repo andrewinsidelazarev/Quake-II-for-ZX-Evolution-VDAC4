@@ -37,10 +37,12 @@ static void out_of_memory (const char *what, size_t n)
 	Sys_Error ("%s: no memory for %u bytes", what, (unsigned)n);
 }
 
-/* 26.11.2026 (плата board_log22): после моделей прошлой карты — запасные буферы кадра (bz_front.c), по одному. */
+/* 26.11.2026 (плата board_log22): после моделей прошлой карты — запасные буферы кадра (bz_front.c), по одному.
+ * 28.11.2026: последним — придержанный блок зоны (объекты игры, common.c Z_ReleaseKept). */
+int Z_ReleaseKept (void);
 int q2_mem_reclaim (void)
 {
-	return R_EspPurgeStale () || BZ_ReleaseSpare ();
+	return R_EspPurgeStale () || BZ_ReleaseSpare () || Z_ReleaseKept ();
 }
 
 void *q2_malloc (size_t n)
@@ -56,6 +58,8 @@ void *q2_malloc (size_t n)
 	if (!p)
 		p = BZ_Borrow ((uint32_t)n);
 	while (!p && BZ_ReleaseSpare ())
+		p = q2_core->alloc (n ? n : 1, ZM_MEM_PSRAM);
+	while (!p && Z_ReleaseKept ())     /* придержанный блок зоны (common.c) — тоже куче */
 		p = q2_core->alloc (n ? n : 1, ZM_MEM_PSRAM);
 	if (!p)
 		out_of_memory ("malloc", n);
@@ -97,6 +101,9 @@ void *q2_realloc (void *p, size_t n)
 
 void q2_free (void *p)
 {
+	int q2_level_free (void *p);   /* sys_esp.c: временный буфер картинки из области уровня */
+	if (q2_level_free (p))
+		return;
 	if (p && !BZ_Unborrow (p))
 		q2_core->free (p);
 }
@@ -115,11 +122,30 @@ char *q2_strdup (const char *s)
 #define MEM_FILES 64            /* столько файлов в памяти разом (сохранения уровней — по 2–3 на уровень) */
 #define NAME_MAX_Q2 128
 
+/*
+ * СЖАТЫЕ ФАЙЛЫ (28.11.2026; Unreal NG: быстрое сохранение base1 — «malloc: no memory for 135168 bytes»).
+ * Файлы сохранений (путь с «/save/»: save/current/<уровень>.sav и .sv2, server.ssv, game.ssv) — сотни КБ, а .sv2
+ * — таблица строк 133 КБ, почти одни нули. Одним куском им в куче ESP места нет (после карты свободно ~80 КБ).
+ * Поэтому они лежат цепочкой блоков: каждые ZRAW байт файла сжаты PackBits (как архивы на карте, evo_fs.c) в
+ * свой небольшой кусок. Quake 2 пишет и читает их только подряд; запись не подряд — отказ (в журнал), чтение с
+ * любого места — распаковкой с начала (бывает лишь в FS_filelength: конец и обратно).
+ */
+#define ZRAW 4096u
+typedef struct zblk_s
+{
+	struct zblk_s *next;
+	uint16_t       raw, plen;    /* байт файла и сжатых */
+	uint8_t        data[];
+} zblk_t;
+
 typedef struct
 {
 	char     name[NAME_MAX_Q2]; /* путь, как его дал Quake 2; пустой — место свободно */
 	uint8_t *data;
 	uint32_t size, cap;
+	int      packed;             /* 1 — сжатый: блоки zhead…ztail, data не нужен */
+	zblk_t  *zhead, *ztail;
+	uint32_t zbytes;             /* сжатых байт всего (журнал) */
 } memfile_t;
 
 typedef struct
@@ -129,6 +155,9 @@ typedef struct
 	void      *store;           /* …файл хранилища (pak)                   */
 	uint32_t   size, pos;
 	int        write;
+	uint8_t   *zbuf;            /* сжатый файл: ZRAW байт — копится запись или распакованный блок чтения */
+	uint32_t   zbase, zlen;      /* с какого байта файла zbuf и сколько в нём */
+	zblk_t    *zcur;            /* чтение: следующий блок */
 } q2file_t;
 
 static memfile_t mem_files[MEM_FILES];
@@ -153,7 +182,7 @@ unsigned q2_memfile_bytes (int *count)
 	for (i = 0; i < MEM_FILES; i++)
 		if (mem_files[i].name[0])
 		{
-			bytes += mem_files[i].cap;
+			bytes += mem_files[i].packed ? mem_files[i].zbytes : mem_files[i].cap;
 			n++;
 		}
 	*count = n;
@@ -182,6 +211,133 @@ static memfile_t *mem_find (const char *name)
 		if (mem_files[i].name[0] && path_eq (mem_files[i].name, name))
 			return &mem_files[i];
 	return NULL;
+}
+
+/* PackBits: c < 128 — дальше c+1 байт как есть; c ≥ 128 — повтор следующего байта c−125 раз (3…130). */
+static uint32_t zpack (const uint8_t *s, uint32_t len, uint8_t *out)
+{
+	uint32_t i = 0, o = 0;
+
+	while (i < len)
+	{
+		uint32_t run = 1, lit = 0;
+
+		while (i + run < len && run < 130 && s[i + run] == s[i])
+			run++;
+		if (run >= 3)
+		{
+			out[o++] = (uint8_t)(run + 125);
+			out[o++] = s[i];
+			i += run;
+			continue;
+		}
+		while (i + lit < len && lit < 128 &&
+		       !(i + lit + 2 < len && s[i + lit] == s[i + lit + 1] && s[i + lit] == s[i + lit + 2]))
+			lit++;
+		out[o++] = (uint8_t)(lit - 1);
+		memcpy (out + o, s + i, lit);
+		o += lit;
+		i += lit;
+	}
+	return o;
+}
+
+static void zunpack (const uint8_t *s, uint32_t plen, uint8_t *out)
+{
+	uint32_t i = 0, o = 0;
+
+	while (i < plen)
+	{
+		uint8_t c = s[i++];
+
+		if (c < 128)
+		{
+			memcpy (out + o, s + i, (size_t)c + 1);
+			i += (uint32_t)c + 1;
+			o += (uint32_t)c + 1;
+		}
+		else
+		{
+			memset (out + o, s[i++], (size_t)c - 125);
+			o += (uint32_t)c - 125;
+		}
+	}
+}
+
+/* Сжатый ли файл: сохранения («/save/» в пути). */
+static int zname (const char *name)
+{
+	const char *s;
+
+	for (s = name; *s; s++)
+		if ((s[0] == '/' || s[0] == '\\') && q2_tolower ((unsigned char)s[1]) == 's' &&
+		    q2_tolower ((unsigned char)s[2]) == 'a' && q2_tolower ((unsigned char)s[3]) == 'v' &&
+		    q2_tolower ((unsigned char)s[4]) == 'e' && (s[5] == '/' || s[5] == '\\'))
+			return 1;
+	return 0;
+}
+
+static void zfree (memfile_t *m)
+{
+	while (m->zhead)
+	{
+		zblk_t *n = m->zhead->next;
+
+		q2_free (m->zhead);
+		m->zhead = n;
+	}
+	m->ztail = NULL;
+	m->zbytes = 0;
+}
+
+/* Запись: накопленный блок zbuf — сжать в свой кусок в конце цепочки. 0 — места нет. */
+static int zflush (q2file_t *f)
+{
+	static uint8_t tmp[ZRAW + ZRAW / 128 + 8];
+	memfile_t *m = f->mem;
+	zblk_t    *b;
+	uint32_t   plen;
+
+	if (!f->zlen)
+		return 1;
+	plen = zpack (f->zbuf, f->zlen, tmp);
+	b = q2_malloc (sizeof(zblk_t) + plen);
+	b->next = NULL;
+	b->raw = (uint16_t)f->zlen;
+	b->plen = (uint16_t)plen;
+	memcpy (b->data, tmp, plen);
+	if (m->ztail)
+		m->ztail->next = b;
+	else
+		m->zhead = b;
+	m->ztail = b;
+	m->zbytes += plen;
+	f->zbase += f->zlen;
+	f->zlen = 0;
+	return 1;
+}
+
+/* Чтение: окно zbuf — на блок, где лежит pos (вперёд по цепочке; назад — с начала). */
+static int zwindow (q2file_t *f, uint32_t pos)
+{
+	if (pos >= f->zbase && pos < f->zbase + f->zlen)
+		return 1;
+	if (pos < f->zbase)
+	{
+		f->zcur = f->mem->zhead;
+		f->zbase = 0;
+		f->zlen = 0;
+	}
+	while (f->zcur)
+	{
+		f->zbase += f->zlen;
+		f->zlen = f->zcur->raw;
+		zunpack (f->zcur->data, f->zcur->plen, f->zbuf);
+		f->zcur = f->zcur->next;
+		if (pos < f->zbase + f->zlen)
+			return 1;
+	}
+	return 0;
 }
 
 FILE *q2_fopen (const char *name, const char *mode)
@@ -221,9 +377,27 @@ FILE *q2_fopen (const char *name, const char *mode)
 		f->mem = m;
 		f->write = 1;
 		f->pos = mode[0] == 'a' ? m->size : 0;
+		if (zname (name) && (mode[0] == 'w' || m->packed))
+		{
+			/* сохранение — сжатыми блоками; дописывать в конец сжатого нельзя — пишем заново */
+			zfree (m);
+			q2_free (m->data);
+			m->data = NULL;
+			m->cap = m->size = 0;
+			m->packed = 1;
+			f->pos = 0;
+			f->zbuf = q2_malloc (ZRAW);
+		}
 	}
-	else if (m)
-		f->mem = m;
+	else if (m || (q2_evo_fetch (name), (m = mem_find (name)) != NULL))
+	{
+		f->mem = m;                 /* в памяти — или был на карте Evo (config.cfg, подпись ячейки — evo_fs.c) */
+		if (m->packed)
+		{
+			f->zbuf = q2_malloc (ZRAW);
+			f->zcur = m->zhead;
+		}
+	}
 	else
 	{
 		f->store = q2_store_open (name, &f->size);
@@ -239,6 +413,15 @@ int q2_fclose (FILE *stream)
 	q2file_t *f = (q2file_t *)stream;
 	if (!f || !f->used)
 		return EOF;
+	if (f->zbuf)
+	{
+		if (f->write)
+		{
+			zflush (f);
+			f->mem->size = f->zbase;
+		}
+		q2_free (f->zbuf);
+	}
 	if (f->store)
 		q2_store_close (f->store);
 	if (ra.file == f)
@@ -297,7 +480,22 @@ size_t q2_fread (void *data, size_t size, size_t count, FILE *stream)
 	if (bytes > len - f->pos)
 		bytes = len - f->pos;
 	bytes -= bytes % size;
-	if (f->mem)
+	if (f->zbuf)
+	{
+		uint32_t done = 0;
+
+		while (done < bytes && zwindow (f, f->pos + done))
+		{
+			uint32_t at = f->pos + done - f->zbase, k = f->zlen - at;
+
+			if (k > bytes - done)
+				k = bytes - done;
+			memcpy ((uint8_t *)data + done, f->zbuf + at, k);
+			done += k;
+		}
+		bytes = done - done % size;
+	}
+	else if (f->mem)
 		memcpy (data, f->mem->data + f->pos, bytes);
 	else
 		bytes = store_read_ra (f, data, bytes);
@@ -316,6 +514,34 @@ size_t q2_fwrite (const void *data, size_t size, size_t count, FILE *stream)
 	m = f->mem;
 	bytes = (uint32_t)(size * count);
 	end = f->pos + bytes;
+	if (f->zbuf)
+	{
+		const uint8_t *p = data;
+		uint32_t       left = bytes;
+
+		if (f->pos != f->zbase + f->zlen)
+		{
+			q2_core->log ("q2: packed file %s: write not in order", m->name);
+			return 0;
+		}
+		while (left)
+		{
+			uint32_t k = ZRAW - f->zlen;
+
+			if (k > left)
+				k = left;
+			memcpy (f->zbuf + f->zlen, p, k);
+			f->zlen += k;
+			p += k;
+			left -= k;
+			if (f->zlen == ZRAW)
+				zflush (f);
+		}
+		f->pos = end;
+		if (end > m->size)
+			m->size = end;
+		return count;
+	}
 	if (end > m->cap)
 	{
 		uint32_t cap = (end + 4095) & ~4095u;      /* растёт кусками по 4 КБ */
@@ -381,6 +607,7 @@ int q2_remove (const char *name)
 	memfile_t *m = mem_find (name);
 	if (!m)
 		return -1;
+	zfree (m);
 	q2_free (m->data);
 	memset (m, 0, sizeof(*m));
 	return 0;
@@ -416,6 +643,31 @@ static int wild_match (const char *p, const char *s)
 			return 0;
 	}
 	return !*s;
+}
+
+/* evo_fs.c: данные файла в памяти (NULL — нет такого) и укоротить его до n байт. */
+uint8_t *q2_mem_data (const char *name)
+{
+	memfile_t *m = mem_find (name);
+
+	return m && !m->packed ? m->data : NULL;   /* сжатый — только через q2_fread */
+}
+
+void q2_mem_truncate (const char *name, uint32_t n)
+{
+	memfile_t *m = mem_find (name);
+
+	if (m && n < m->size)
+	{
+		uint8_t *p = q2_realloc (m->data, n ? n : 1);   /* кусок меньше — на месте */
+
+		if (p)
+		{
+			m->data = p;
+			m->cap = n ? n : 1;
+		}
+		m->size = n;
+	}
 }
 
 const char *q2_mem_find (const char *pattern, int *iter)

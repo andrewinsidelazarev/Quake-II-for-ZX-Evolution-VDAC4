@@ -2160,8 +2160,11 @@ static void fs_merge (void)
 
 /* ---------------------------------------------------------------- 2D */
 
+static unsigned dbg_pics;           /* 29.11.2026, поиск пропавшего меню: картинок в этом кадре (BZ_DiagFrame) */
+
 static void put_pic (int x, int y, int w, int h, uint32_t addr, int stride, uint32_t ss, uint32_t ts, int key)
 {
+	dbg_pics++;
 	put (((uint32_t)BZ_PIC << 24) | (key ? 1u : 0u));
 	put (bz_xy (x, y));
 	put ((uint32_t)w | ((uint32_t)h << 16));
@@ -2249,15 +2252,46 @@ void BZ_Fill (int x, int y, int w, int h, int c)
 	put ((uint32_t)(c & 255));
 }
 
+/* 28.11.2026: на плате меню не появлялось (кадры шли, на экране — прежний кадр), в эмуляторе — есть. Картинки
+ * (PIC) ядро на плате рисует, под подозрением затемнение (FILL с битом 1). bz_fade 0 — меню без затемнения:
+ * проверка на плате; на ESP по умолчанию 0, на ПК 1 (сверка с трассами). */
+static cvar_t *bz_fade_cv;
+
 void BZ_FadeScreen (void)
 {
 	if (!BZ_Enabled ())
+		return;
+	if (bz_fade_cv && !bz_fade_cv->value)
 		return;
 	put (((uint32_t)BZ_FILL << 24) | 2u);
 	put (bz_xy (0, 0));
 	put ((uint32_t)vid.width | ((uint32_t)vid.height << 16));
 	put (0);
 }
+
+#ifdef BZ_ESP
+/* 29.11.2026: что в ядре на плате, когда открыто меню (bz_link.c, bz_link_diag_frame); зовёт in_esp.c раз в 5 с */
+void bz_link_diag_frame (uint32_t fb0, uint32_t fb1, uint32_t stride, int menu);
+
+static struct { uint16_t pics; uint8_t had3d; } dbg_ring[16];   /* последние кадры: картинок, был ли мир */
+static unsigned dbg_nframes;
+
+void BZ_DiagFrame (int menu)
+{
+	void q2_esp_log (const char *fmt, ...);
+	char text[16 * 8 + 1];
+	int  i, n = 0;
+
+	for (i = 0; i < 16; i++)
+	{
+		unsigned k = (dbg_nframes + (unsigned)i) & 15u;      /* от старых к новым */
+		n += sprintf (text + n, "%u%c ", dbg_ring[k].pics, dbg_ring[k].had3d ? 'w' : '-');
+	}
+	q2_esp_log ("bz: frames ended %u; last 16 (pics, w = world): %s", dbg_nframes, text);
+	if (mapa.tex_end)
+		bz_link_diag_frame (mapa.fb0, mapa.fb1, (uint32_t)((vid.width + 15) & ~15), menu);
+}
+#endif
 
 /* ---------------------------------------------------------------- кадр, сравнение, отчёт */
 
@@ -2314,6 +2348,11 @@ int BZ_Enabled (void)
 void BZ_Init (void)
 {
 	bz_enable_cv = ri.Cvar_Get ("bz_enable", "1", 0);
+#ifdef BZ_ESP
+	bz_fade_cv = ri.Cvar_Get ("bz_fade", "0", 0);
+#else
+	bz_fade_cv = ri.Cvar_Get ("bz_fade", "1", 0);
+#endif
 	bz_dump_cv = ri.Cvar_Get ("bz_dump", "0", 0);
 	bz_clear_cv = ri.Cvar_Get ("bz_clear", "251", 0);
 	bz_trace_cv = ri.Cvar_Get ("bz_trace", "0", 0);
@@ -2598,6 +2637,12 @@ void BZ_EndFrame (const unsigned char *palette_rgba)
 	put ((uint32_t)BZ_FRAME << 24);
 	put ((uint32_t)(int)(bz_blend[0] * 255) | ((uint32_t)(int)(bz_blend[1] * 255) << 8) |
 	     ((uint32_t)(int)(bz_blend[2] * 255) << 16) | ((uint32_t)a << 24));
+#ifdef BZ_ESP
+	dbg_ring[dbg_nframes & 15u].pics = (uint16_t)dbg_pics;
+	dbg_ring[dbg_nframes & 15u].had3d = (uint8_t)bz_had3d;
+	dbg_nframes++;
+#endif
+	dbg_pics = 0;
 	bz_had3d = 0;
 
 #ifdef BZ_ESP

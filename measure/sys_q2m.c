@@ -368,6 +368,19 @@ static int Q2M_Scenario (int frame)
 			sc_measuring = 0;
 			return 0;	/* демо кончилось: сервер погашен, клиент отключён */
 		}
+		else
+		{
+			/* 29.11.2026: на плате меню поверх демо не появлялось — трасса кадров с меню для стенда RTL.
+			 * Q2M_MENU_AT=N — на N-м кадре демо открыть меню (как Esc), Q2M_MENU_FOR=M — ещё M кадров, и конец. */
+			static int demo_frame;
+			const char *at = getenv ("Q2M_MENU_AT"), *len = getenv ("Q2M_MENU_FOR");
+
+			demo_frame++;
+			if (at && demo_frame == atoi (at))
+				Cbuf_AddText ("menu_main\n");
+			if (at && demo_frame >= atoi (at) + (len ? atoi (len) : 30))
+				return 0;
+		}
 		return 1;
 
 	case SC_FIGHT:
@@ -516,6 +529,12 @@ int main (int argc, char **argv)
 	qargv[qargc++] = "q2m";
 
 	Qcommon_Init (qargc, qargv);
+	{
+		/* 29.11.2026: стартовый экран, как у ESP (q2_app.c зовёт SCR_TitleReady после Qcommon_Init) — с +set scr_title 1
+		 * трасса для стенда RTL идёт тем же потоком, что у Q2.ELF (картинка zxtitle, растянутая отрисовка) */
+		void SCR_TitleReady (void);
+		SCR_TitleReady ();
+	}
 	Cmd_AddCommand ("q2m_stats", Q2M_Stats_f);
 	q2m_frame_cvar = Cvar_Get ("q2m_frame", "0", 0);
 

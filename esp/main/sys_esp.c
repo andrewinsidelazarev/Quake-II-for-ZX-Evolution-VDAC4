@@ -103,8 +103,21 @@ void Sys_Error (char *error, ...)
 	q2_esp_exit (1);
 }
 
+/* Строка в журнал ESP (не на экран игры) — для рендера ref_esp (p06), у него q2_core нет. */
+void q2_esp_log (const char *fmt, ...)
+{
+	char    line[136];
+	va_list ap;
+
+	va_start (ap, fmt);
+	vsnprintf (line, sizeof(line), fmt, ap);
+	va_end (ap);
+	q2_core->log ("q2: %s", line);
+}
+
 void Sys_Quit (void)
 {
+	q2_evo_store_config ();         /* настройки — на карту Evo (evo_fs.c) */
 	q2_esp_exit (0);
 }
 
@@ -145,11 +158,15 @@ void Sys_SendKeyEvents (void)
 {
 	if (q2_stop_request)
 		q2_esp_exit (0);
+	IN_EvoKeys ();                  /* клавиатура, мышь, джойстик Evo (in_esp.c) */
 	sys_frame_time = (unsigned)Sys_Milliseconds ();
 }
 
+/* Qcommon_Init зовёт после exec default.cfg и config.cfg, до CL_Init: раскладка Evo — здесь (in_esp.c). */
 void Sys_Init (void)
 {
+	IN_EvoBinds ();
+	q2_evo_hooks ();                /* сохранения — через карту Evo (evo_fs.c) */
 }
 
 void Sys_AppActivate (void)
@@ -195,6 +212,8 @@ static uint32_t   hunk_used;    /* занято в последнем куске
 static uint32_t   hunk_total;   /* занято во всей области — итог Hunk_End */
 static int        hunk_exact;   /* 1 — точный запрос: первый Hunk_Alloc обязан лечь в первый кусок */
 static int        hunk_level;   /* 1 — область карты начата в области уровня (ниже) */
+static int        hunk_open;    /* 1 — между Hunk_Begin и Hunk_End */
+static int        level_loading;   /* 1 — идёт загрузка карты: от сброса области до q2_map_report */
 
 /* ---------------------------------------------------------------- область уровня */
 
@@ -222,7 +241,15 @@ static int        hunk_level;   /* 1 — область карты начата 
  *   не требуется вовсе. Карта рендера растёт снизу на месте (Hunk_Alloc), пока не упрётся в буфер сверху.
  *   Замер (Unreal NG с PSRAM как на плате): base2 — столкновения 642 КБ + карта ~1650 КБ + буфер 182 КБ.
  */
-#define LEVEL_KEEP  (704u << 10)    /* обычной куче оставить хотя бы столько: шапки md2, буфер команд кадра,
+/* 28.11.2026: 704 → 480 КБ. Настоящая игра (Unreal NG): base2 после base1 — куску карты 211 КБ не хватило места
+ * в области (2070 + 211 + временный буфер 182 > 2304 КБ), а в куче, раздробленной объектами игры и файлами
+ * сохранений, — тоже. Остаток области после карты теперь берут модели (Hunk_Begin) и временные точки картинок
+ * (R_EspTemp), поэтому куче столько, сколько раньше, не нужно. */
+/* 29.11.2026: 480 → 448 КБ. Плата дала 4208 КБ вместо 4224 — область 2448 КБ, а demo1 (base2) нужно 2070 + 211 +
+ * 182 = 2463: «Hunk: no memory for 216064». Замер по шагам (Unreal NG, 4208 КБ): куча после области 480 КБ,
+ * буферы команд берут 160, картинка заставки 16, первый кадр 0 — остаётся 304, а за загрузку карты куча
+ * расходует ~30 КБ. Временные точки картинок теперь сначала из области (R_EspTemp). */
+#define LEVEL_KEEP  (448u << 10)    /* обычной куче оставить хотя бы столько: шапки md2, буфер команд кадра,
                                      * картинки по пути (Unreal NG, PSRAM как на плате: при 400 КБ на втором
                                      * круге демо распаковке шкурки PCX не нашлось 58 КБ одним куском).
                                      * 25.11.2026: 640 → 704 КБ — со звуком (заголовки звуков, файлы pak при
@@ -240,6 +267,14 @@ static uint32_t  level_last;        /* смещение последнего в�
 static uint32_t  level_top;         /* занято сверху временным буфером (0 — буфера нет) */
 static struct { void *area; hunkblk_t *blk; } level_spill[LEVEL_SPILL];
 static int       level_nspill;
+#define LEVEL_MODEL_GAP (128u << 10)   /* моделям из остатка области — только если сверху останется столько */
+static unsigned  level_models;      /* сколько моделей легло в область (для журнала) */
+
+/* Временные буферы картинок (28.11.2026, R_EspTemp ниже): стек сверху области, под временным буфером уровня.
+ * Каждый живёт от загрузки картинки до её отдачи ядру; освобождаются обычно в обратном порядке. */
+#define LEVEL_TMP_N 8
+static struct { byte *p; int freed; } level_tmp[LEVEL_TMP_N];
+static int       level_ntmp;
 
 static int level_owns (const void *p)
 {
@@ -249,6 +284,8 @@ static int level_owns (const void *p)
 /* сколько свободно между нижней частью и временным буфером сверху */
 static uint32_t level_room (void)
 {
+	if (level_base && level_ntmp)
+		return (uint32_t)(level_tmp[level_ntmp - 1].p - (level_base + level_used));
 	return level_base ? level_size - level_top - level_used : 0;
 }
 
@@ -278,9 +315,16 @@ static void *level_cm_alloc (int size)
 	return p;
 }
 
-/* CM_LevelResetHook (cmodel.c): таблицы прежней карты отданы — область снова с начала */
+/* CM_LevelResetHook (cmodel.c): таблицы прежней карты отданы — область снова с начала. Модели, что легли в остаток
+ * области (Hunk_Begin, 28.11.2026), рендер сначала отдаёт: их память сейчас достанется новой карте. */
+void R_EspPurgeArea (const void *lo, const void *hi);   /* ref_esp (p06), r_model.c */
+
 static void level_reset (void)
 {
+	if (level_base)
+		R_EspPurgeArea (level_base, level_base + level_size);
+	level_ntmp = 0;      /* временные буферы картинок — тоже (их уже отдали ядру) */
+	level_loading = 1;
 	level_used = 0;
 	level_last = 0;
 	level_top = 0;      /* временный буфер, брошенный оборванной загрузкой, тоже больше не нужен */
@@ -291,7 +335,7 @@ void *q2_level_scratch (int size)
 {
 	uint32_t n = ((uint32_t)size + 15) & ~15u;
 
-	if (level_top || size <= 0 || level_room () < n)
+	if (level_top || level_ntmp || size <= 0 || level_room () < n)
 		return NULL;
 	level_top = n;
 	if (level_used + level_top > level_peak)
@@ -309,6 +353,54 @@ int q2_level_scratch_free (void *p)
 	if (level_top && (byte *)p == level_base + level_size - level_top)
 		level_top = 0;
 	return 1;
+}
+
+/* Временный буфер картинки на n байт: стек сверху области (под временным буфером уровня) или NULL. */
+static void *level_temp (uint32_t n)
+{
+	byte *top;
+
+	n = (n + 15) & ~15u;
+	/* пока в область грузится карта (её hunk открыт или занят временный буфер уровня) — не брать: карте нужен
+	 * весь остаток (Unreal NG 28.11: base2 после base1 — стены легли сюда, и кусок карты 216 КБ ушёл в кучу) */
+	if (!level_base || level_loading || level_ntmp >= LEVEL_TMP_N || level_top || (hunk_open && hunk_level) ||
+	    level_room () < n)
+		return NULL;
+	top = level_ntmp ? level_tmp[level_ntmp - 1].p : level_base + level_size - level_top;
+	level_tmp[level_ntmp].p = top - n;
+	level_tmp[level_ntmp].freed = 0;
+	return level_tmp[level_ntmp++].p;
+}
+
+/* q2_free (compat.c): указатель внутрь области — не в кучу. 1 — он из области (временный буфер отдан). */
+int q2_level_free (void *p)
+{
+	int i;
+
+	if (!p || !level_owns (p))
+		return 0;
+	for (i = 0; i < level_ntmp; i++)
+		if (level_tmp[i].p == p)
+			level_tmp[i].freed = 1;
+	while (level_ntmp && level_tmp[level_ntmp - 1].freed)
+		level_ntmp--;
+	return 1;
+}
+
+/* ref_esp (p06, ESP_TEMP): точки картинки на время загрузки в ядро — куча, не хватило — сверху области
+ * уровня (там после карты свободно сотни КБ, а куча раздроблена), нет и там — как обычно (q2_malloc). */
+void *R_EspTemp (int size)
+{
+	/* 29.11.2026: сначала область уровня (когда можно — level_temp), потом куча. Картинка стартового экрана
+	 * (zxtitle 424×240, 101 КБ) грузится до первой карты, когда область пуста; из кучи она дробила её —
+	 * плата: demo1 упала на «Hunk: no memory for 216064» (кусок 160 КБ вместо ~200) */
+	void *p = level_temp ((uint32_t)size);
+
+	if (!p)
+		p = q2_core->alloc (size > 0 ? (uint32_t)size : 1u, ZM_MEM_PSRAM);
+	if (!p)
+		p = q2_malloc ((size_t)size);
+	return p;
 }
 
 /* CM_LevelScratchHook / CM_LevelScratchFreeHook (cmodel.c) — то же для lump-ов столкновений */
@@ -412,6 +504,7 @@ static void zone_report (void)
 
 void q2_map_report (void)
 {
+	level_loading = 0;          /* карта загружена: временные буферы картинок — снова можно из области */
 	extern int z_count, z_bytes;
 	void       R_EspModelBytes (unsigned *bytes, int *count);   /* рендер (ref_esp, p06) */
 	unsigned   models;
@@ -433,6 +526,7 @@ void q2_map_report (void)
 	              (unsigned)(mem_largest () >> 10), (unsigned)(level_used >> 10), (unsigned)(level_size >> 10),
 	              (unsigned)z_bytes >> 10, z_count, models >> 10, nmodels, (unsigned)(BZ_CmdBufBytes () >> 10),
 	              (unsigned)(BZ_StoreBytes () >> 10));
+	q2_core->log ("q2: map: models in the level area %u (since start)", level_models);
 }
 
 /* Отчёт о памяти в журнал: свободно всего (сумма кусков, взятых жадно — самый большой, потом
@@ -574,7 +668,18 @@ void *Hunk_Begin (int maxsize)
 	 * заголовка, он растёт на месте с каждым Hunk_Alloc; области нет — малым куском обычной кучи */
 	hunk_exact = (uint32_t)maxsize < HUNK_EXACT;
 	hunk_level = 0;
-	if (hunk_exact)
+	/* 28.11.2026 (Unreal NG: «новая игра» — base1 не нашла 53 КБ одним куском в куче, а в области уровня пустовало
+	 * 250–330 КБ): точный запрос (md2, спрайт), когда карта уже в области, — из её остатка, если после него
+	 * сверху останется LEVEL_MODEL_GAP под временный буфер. Модели оттуда рендер отдаёт при сбросе области
+	 * (level_reset → R_EspPurgeArea), Hunk_Free их не трогает (место вернёт сброс). */
+	if (hunk_exact && level_used && level_room () >= sizeof(hunkblk_t) + (uint32_t)maxsize + 15 + LEVEL_MODEL_GAP)
+	{
+		hunk_first = hunk_last = level_take (sizeof(hunkblk_t) + (uint32_t)maxsize);
+		hunk_first->next = NULL;
+		hunk_first->size = (uint32_t)maxsize;
+		level_models++;
+	}
+	else if (hunk_exact)
 		hunk_first = hunk_last = hunk_block ((uint32_t)maxsize, (uint32_t)maxsize);
 	else if (level_room () >= sizeof(hunkblk_t) + HUNK_STEP)
 	{
@@ -587,6 +692,7 @@ void *Hunk_Begin (int maxsize)
 		hunk_first = hunk_last = hunk_block (HUNK_STEP, 32);
 	hunk_used = 0;
 	hunk_total = 0;
+	hunk_open = 1;
 	return hunk_first + 1;
 }
 
@@ -613,6 +719,10 @@ void *Hunk_Alloc (int size)
 			Sys_Error ("Hunk_Alloc: first %u bytes do not fit the first block (%u)",
 			           (unsigned)n, (unsigned)hunk_last->size);
 		hunk_shrink (hunk_last, hunk_used);         /* хвост прошлого куска — обратно в кучу */
+		if (hunk_level)
+			q2_core->log ("q2: hunk: map block %u KB to the heap (level %u/%u KB, top %u KB, temp %d)",
+			              (unsigned)(n >> 10), (unsigned)(level_used >> 10), (unsigned)(level_size >> 10),
+			              (unsigned)(level_top >> 10), level_ntmp);
 		b = hunk_block (n > HUNK_STEP ? n : HUNK_STEP, n);
 		if (hunk_level)                             /* карта не влезла в область уровня: кусок кучи — на учёт */
 		{
@@ -635,6 +745,7 @@ void *Hunk_Alloc (int size)
 
 int Hunk_End (void)
 {
+	hunk_open = 0;
 	hunk_shrink (hunk_last, hunk_used);
 	return (int)hunk_total;
 }

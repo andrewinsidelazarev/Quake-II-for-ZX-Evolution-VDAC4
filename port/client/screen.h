@@ -33,7 +33,11 @@ void	SCR_EndLoadingPlaque (void);
 #define SCR_HAS_LOADBAR 1	// measure/vid_q2m.c собирается и с исходниками id, где полосы нет
 enum { LS_MAP, LS_SOUNDS, LS_WORLD, LS_MODELS, LS_REST, LS_N };
 extern struct cvar_s	*scr_loadbar;
+extern struct cvar_s	*scr_title;	// порт VDAC4: стартовый экран (cl_scrn.c)
 void	SCR_LoadingProgress (int stage, int done, int total);
+void	SCR_TitleBegin (void);		// порт VDAC4: стартовый экран (scr_title) — конец CL_Init
+void	SCR_TitleReady (void);		// можно рисовать стартовый экран (ESP: после области уровня)
+void	SCR_TitleEnd (void);		// снять стартовый экран (CL_Drop: загрузка сорвалась)
 void	SCR_LoadingWorldProgress (int done, int total);
 
 void	SCR_DebugGraph (float value, int color);

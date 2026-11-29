@@ -222,6 +222,32 @@ ESP = {
          '\treturn 1;\n'
          '}\n'
          '\n'
+         '/*\n'
+         '================\n'
+         'R_EspPurgeArea — ref_esp (28.11.2026): отдать модели (md2, спрайты), чей hunk лежит в [lo, hi) — в области\n'
+         'уровня ESP. Остаток области после карты отдаётся моделям (sys_esp.c, Hunk_Begin), а новая карта начинает\n'
+         'область заново (сброс в CM_LoadMap — кадров 3D уже нет, R_EspFrameBlocked): модели оттуда до сброса\n'
+         'отдаются, клиент зарегистрирует их снова и они перечитаются из pak. Карта мира — не здесь (её отдаёт\n'
+         'R_BeginRegistration).\n'
+         '================\n'
+         '*/\n'
+         'void R_EspPurgeArea (const void *lo, const void *hi)\n'
+         '{\n'
+         '\tint\t\ti;\n'
+         '\tmodel_t\t*mod;\n'
+         '\n'
+         '\tfor (i = 0, mod = mod_known ; i < mod_numknown ; i++, mod++)\n'
+         '\t\tif (mod->name[0] && (mod->type == mod_alias || mod->type == mod_sprite)\n'
+         '\t\t\t&& (const byte *)mod->extradata >= (const byte *)lo && (const byte *)mod->extradata < (const byte *)hi)\n'
+         '\t\t{\n'
+         '\t\t\tpurge_count++;\n'
+         '\t\t\tpurge_bytes += (unsigned)mod->extradatasize;\n'
+         '\t\t\tMod_EspStoreFree (mod);\t// куски хранилища SDRAM (кадры md2) — назад\n'
+         '\t\t\tHunk_Free (mod->extradata);\t// в области — ничего не делает: место вернёт сброс\n'
+         '\t\t\tmemset (mod, 0, sizeof(*mod));\n'
+         '\t\t}\n'
+         '}\n'
+         '\n'
          '// ref_esp: сколько моделей сброшено и сколько байт они держали — для отчёта о памяти ESP\n'
          'void R_EspPurgeStats (int *count, unsigned *bytes)\n'
          '{\n'
@@ -490,7 +516,17 @@ ESP = {
          '\tloadmodel->vis = (dvis_t *)CM_SharedVisibility (loadmodel->name,\n'
          '\t\theader->lumps[LUMP_VISIBILITY].filelen);\t\t\t// ref_esp: общая с CM\n'
          '\tif (!loadmodel->vis)\n'
-         '\t\tMod_Lump (Mod_LoadVisibility, &header->lumps[LUMP_VISIBILITY]);\n'),
+         '\t\tMod_Lump (Mod_LoadVisibility, &header->lumps[LUMP_VISIBILITY]);\n'
+         '#ifdef BZ_ESP\t// ESP, 28.11.2026: общие ли плоскости и видимость с CM (в журнал ESP, не на экран)\n'
+         '\t{\n'
+         '\t\tvoid q2_esp_log (const char *fmt, ...);\n'
+         '\t\tq2_esp_log ("ref_esp: %s: planes %d %s, vis %d %s", loadmodel->name,\n'
+         '\t\t\theader->lumps[LUMP_PLANES].filelen / (int)sizeof(dplane_t),\n'
+         '\t\t\tCM_SharedPlanes (loadmodel->name, header->lumps[LUMP_PLANES].filelen / (int)sizeof(dplane_t)) ? "shared" : "own",\n'
+         '\t\t\theader->lumps[LUMP_VISIBILITY].filelen,\n'
+         '\t\t\tCM_SharedVisibility (loadmodel->name, header->lumps[LUMP_VISIBILITY].filelen) ? "shared" : "own");\n'
+         '\t}\n'
+         '#endif\n'),
         # модели md2 (Unreal NG 24.11: на base2 модель 305 КБ не легла — файл лежал в зоне и ждал второй такой же
         # кусок в hunk): файл читается прямо в hunk, Mod_LoadAliasModel раскладывает его на месте — id копирует
         # каждую часть md2 на то же смещение, меняя только порядок байт (у ESP он и так свой)
@@ -1109,6 +1145,27 @@ void E_DrawEntities (int translucent)
 '''
 
 
+# 28.11.2026 (Unreal NG: меню выхода после base1 — «malloc: no memory for 76800 bytes», quit.pcx 320×240): точки
+# картинки нужны ESP лишь на время загрузки в ядро (BZ_ImageLoaded их отдаёт), а куча после карты раздроблена.
+# Такие буферы — ESP_TEMP: на ESP R_EspTemp (sys_esp.c: куча, не хватило — стек сверху области уровня), на ПК
+# — malloc. Освобождаются обычным free (q2_free узнаёт буфер из области).
+TEMP_IMG = [
+    ('#include "r_local.h"\n',
+     '#include "r_local.h"\n'
+     '#ifdef BZ_ESP\t// ref_esp: временные точки картинок (sys_esp.c)\n'
+     'void\t*R_EspTemp (int size);\n#define ESP_TEMP(n)\tR_EspTemp (n)\n'
+     '#else\n#define ESP_TEMP(n)\tmalloc (n)\n#endif\n'),
+    ('\tout = malloc ( (pcx->ymax+1) * (pcx->xmax+1) );\n',
+     '\tout = ESP_TEMP ( (pcx->ymax+1) * (pcx->xmax+1) );\t// ref_esp: временный буфер\n'),
+    ('\timage->pixels[0] = malloc (c);\n',
+     '\timage->pixels[0] = ESP_TEMP (c);\t// ref_esp: отдаются после загрузки в ядро\n'),
+    ('\timage->pixels[0] = malloc (size);\n',
+     '\timage->pixels[0] = ESP_TEMP (size);\t// ref_esp: отдаются после загрузки в ядро\n'),
+    ('\t\t\t\tout = malloc (w * h);\n',
+     '\t\t\t\tout = ESP_TEMP (w * h);\t// ref_esp: временный буфер\n'),
+]
+
+
 def make(src, out):
     out = p04_ref_bz.make(src, out)
     for name, pairs in ESP.items():
@@ -1116,6 +1173,7 @@ def make(src, out):
     for name, pairs in ENT.items():
         p04_ref_bz._patch(pathlib.Path(out) / name, pairs)
     (pathlib.Path(out) / 'r_ent.c').write_bytes(R_ENT_C.encode('utf-8'))
+    p04_ref_bz._patch(pathlib.Path(out) / 'r_image.c', TEMP_IMG)
     return out
 
 

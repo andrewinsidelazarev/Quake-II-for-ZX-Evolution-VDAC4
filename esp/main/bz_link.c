@@ -152,6 +152,8 @@ static void link_diag (const char *what)
 	              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], (unsigned)bad_reads);
 }
 
+int bz_tang_aspect43;   /* 1 — TS-Config у Tang выводится 4:3 (CTRL бит 14 = 0); q2_app.c → scr_title 2 */
+
 int bz_link_open (uint32_t *version)
 {
 	uint32_t v = 0, st = 0, t0, ctrl = 0, size = 0, w;
@@ -159,7 +161,13 @@ int bz_link_open (uint32_t *version)
 
 	link_ok = 0;
 	if (q2_core->link_read (TS_CTRL, &ctrl, 1) == ZM_OK)
+	{
 		size = (ctrl >> 15) & 3u;
+		/* ASPECT (бит 14, 1 — 16:9): как Tang растягивает кадр TS-Config. Заставка ESP рисуется так же, как
+		 * у запускателя Z80 до включения ядра: 16:9 — на всю ширину, 4:3 — 320 точек в середине (29.11.2026) */
+		bz_tang_aspect43 = !((ctrl >> 14) & 1u);
+		q2_core->log ("q2: Tang aspect %s", bz_tang_aspect43 ? "4:3" : "16:9");
+	}
 	if (size == 3)
 		size = 0;
 	r = q2_core->core_load ("Q2", &v);
@@ -427,6 +435,13 @@ static int read_free (uint32_t *out)
 #define LINK_POLL_US   150u      /* шаг короткого ожидания места в очереди ядра                         */
 #define LINK_SPIN_US   1500u     /* сколько ждать коротко, прежде чем уснуть на 1 мс                    */
 #define LINK_RD_POLL_US 20u      /* шаг ожидания конца чтения SDRAM игрой                                */
+/* 28.11.2026 (плата board_log44: модели на ядре 0 — 13–18 мс за кадр, из них чтения места — ~5 мс, ~230 чтений по
+ * ~22 мкс): очередь ядра — 2048 слов, ядро разбирает её за 2–3 мс (~0,7 слова в мкс; 512 слов — ~0,7 мс). Оказалась
+ * полна (места меньше LINK_MIN_FREE) — раньше LINK_FULL_GAP_US место не перечитывать: свободнее она стать не
+ * успеет, а ядру работы в ней ещё на миллисекунды. */
+#define LINK_FULL_GAP_US 400u
+static uint32_t full_at;           /* такт последнего чтения, когда очередь была полна */
+static int      full_seen;         /* 1 — последнее чтение места: очередь полна */
 
 static volatile int rd_active;   /* 1 — игра читает SDRAM ядра (bz_link_read): задача LINK пачку не начинает */
 
@@ -478,6 +493,21 @@ static int link_chunk (const uint32_t **pw, uint32_t *pn, int wait)
 
 		if (!link_free_est || (link_free_est < LINK_MIN_FREE && link_free_est < count))
 		{
+			uint32_t since;
+
+			/* недавно была полна (LINK_FULL_GAP_US) — не читать: не ждём — вернуться, ждём — дождаться срока */
+			since = lc_now () - full_at;
+			if (full_seen && since < LINK_FULL_GAP_US * 240u)
+			{
+				if (!wait || (wait == 2 && ent_startable ()))
+				{
+					r = 1;
+					break;
+				}
+				c0 = lc_now ();
+				spin_us ((LINK_FULL_GAP_US * 240u - since) / 240u + 1u);
+				lc_wait += lc_now () - c0;
+			}
 			/* Место в очереди читаем дважды и берём меньшее. Между чтениями ядро только забирает слова, так
 			 * что второе число не меньше первого; если меньше — одно из чтений испорчено (LINK без проверки
 			 * целостности). Испорченное «больше» без второго чтения переполнило бы очередь.
@@ -504,6 +534,9 @@ static int link_chunk (const uint32_t **pw, uint32_t *pn, int wait)
 			if (f2 < f1)
 				fifo_disagree++;
 			link_free_est = f1 < f2 ? f1 : f2;
+			full_seen = link_free_est < LINK_MIN_FREE;
+			if (full_seen)
+				full_at = lc_now ();
 			if (link_free_est < LINK_MIN_FREE && link_free_est < count)
 			{
 				/* мало места: ядро ещё рисует — подождать (см. выше) или (модели, новые модели) вернуться */
@@ -627,6 +660,42 @@ void bz_link_report (int frames)
 	wait0 = wait;
 	reads0 = reads;
 	rbytes0 = rbytes;
+}
+
+/* 29.11.2026: на плате меню поверх игры не видно, хотя кадры идут (в эмуляторе видно). Что в самом ядре:
+ * FRAMES — сколько команд FRAME оно выполнило (растёт — кадры меняются), STATUS; menu — ещё и строка y обоих
+ * кадровых буферов (64 точки с x) из его SDRAM: есть ли там точки плашки меню. Зовёт задача игры раз в 5 с. */
+void bz_link_diag_frame (uint32_t fb0, uint32_t fb1, uint32_t stride, int menu)
+{
+	static const char hx[] = "0123456789abcdef";
+	uint32_t frames = 0, st = 0, b, i;
+	uint8_t  row[64];
+	char     text[2][2 * 64 + 1];
+	int      ok[2] = { -1, -1 };
+
+	if (!link_ok)
+		return;
+	reg_read (BZ_FRAMES, &frames);
+	reg_read (BZ_STATUS, &st);
+	if (!menu || !bz_link_can_read () || has_dma)   /* с DMA (плата) не читать: чтение из задачи игры сбило поток, ядро встало */
+	{
+		q2_core->log ("q2: core: frames %u, STATUS %02x", (unsigned)frames, (unsigned)st);
+		return;
+	}
+	for (b = 0; b < 2; b++)
+	{
+		ok[b] = bz_link_read ((b ? fb1 : fb0) + 40u * stride + 152u, row, sizeof(row));
+		for (i = 0; i < sizeof(row); i++)
+		{
+			text[b][2 * i] = hx[row[i] >> 4];
+			text[b][2 * i + 1] = hx[row[i] & 15];
+		}
+		text[b][2 * sizeof(row)] = 0;
+	}
+	q2_core->log ("q2: core: frames %u, STATUS %02x, menu row 40 x 152 (read %d %d)", (unsigned)frames, (unsigned)st,
+	              ok[0], ok[1]);
+	q2_core->log ("q2: core: fb0 %s", text[0]);
+	q2_core->log ("q2: core: fb1 %s", text[1]);
 }
 
 /* Чтение SDRAM с замером (Q2M_LREAD) */
@@ -777,6 +846,27 @@ static int sink_step (int wait)
 	return r == 1 ? 2 : 1;
 }
 
+/*
+ * 28.11.2026 (плата board_log44: модели на ядре 0 — 13–18 мс за кадр вместе с отправкой изнутри них, мир на ядре 1 —
+ * 11–16 мс, игра ждёт модели на метке ~7 мс): пока игра ждёт на метке, отправку ведёт она (bz_link_ent_join), а
+ * модели на ядре 0 только считают (bz_link_tick молчит). Отправку в каждый миг ведёт одна сторона — та, что взяла
+ * замок sink_lock (двоичный семафор, взятие без ожидания); не взяла — ничего не шлёт.
+ */
+static void *sink_lock;
+static volatile int join_helping;      /* игра ждёт на метке и шлёт сама */
+
+/* sink_step под замком: 3 — замок у другой стороны (ничего не сделано). */
+static int sink_try (int wait)
+{
+	int r;
+
+	if (q2_core->signal_wait (sink_lock, 0) != ZM_OK)
+		return 3;
+	r = sink_step (wait);
+	q2_core->signal_give (sink_lock);
+	return r;
+}
+
 static void tx_task (void *arg)
 {
 	/* стек задачи (arg ≠ NULL — 16 КБ) — сторона моделей (bz_ectx, bz_int.h): от вершины (рядом с этим кадром) на 16 КБ
@@ -791,6 +881,8 @@ static void tx_task (void *arg)
 	(void)arg;
 	while (!tx_quit)
 	{
+		int r;
+
 		if (ent_startable ())
 		{
 			uint32_t c0 = lc_now ();
@@ -802,8 +894,11 @@ static void tx_task (void *arg)
 			ent_runs++;
 			continue;
 		}
-		if (!sink_step (2))
+		r = sink_try (2);
+		if (!r)
 			q2_core->signal_wait (tx_work, 100);
+		else if (r == 3)                /* шлёт игра (на метке) — подождать её */
+			q2_core->signal_wait (tx_work, 1);
 	}
 	bz_e_sp[1] = 0;
 	tx_alive = 0;
@@ -814,10 +909,10 @@ void bz_link_tick (void)
 {
 	uint32_t c = lc_now (), k;
 
-	if (c - tick_at < LINK_TICK_US * 240u)
+	if (join_helping || c - tick_at < LINK_TICK_US * 240u)
 		return;
 	tick_at = c;
-	for (k = 0; k < 4 && sink_step (0) == 1; k++)
+	for (k = 0; k < 4 && sink_try (0) == 1; k++)
 		;
 }
 
@@ -835,8 +930,12 @@ uint32_t *bz_link_ent_chunk (uint32_t *full, uint32_t n)
 		uint32_t c0 = lc_now ();
 
 		while (eq_put - eq_get >= eq_chunks)
-			if (!sink_step (1))
+		{
+			int r = sink_try (1);
+
+			if (!r || r == 3)     /* до метки кускам не уйти (ждать игру) или шлёт игра */
 				q2_core->signal_wait (tx_work, 1);
+		}
 		lc_ewait += lc_now () - c0;
 	}
 	return eq_pool + (eq_put % eq_chunks) * eq_words;
@@ -889,8 +988,17 @@ void bz_link_ent_join (void)
 	__sync_synchronize ();
 	tq_put++;
 	q2_core->signal_give (tx_work);
+	/* модели ещё считаются: слать самой (поток — по порядку, до метки и куски за ней), задаче — только модели */
+	join_helping = 1;
 	while (ent_seq_done != ent_seq_post)
-		q2_core->signal_wait (ent_sig, 20);
+	{
+		int r = sink_try (0);
+
+		if (r != 1)                 /* слать нечего, очередь ядра полна или замок у задачи — подождать */
+			q2_core->signal_wait (ent_sig, 1);
+	}
+	join_helping = 0;
+	q2_core->signal_give (tx_work);   /* остальное (куски моделей за меткой) — задаче */
 }
 
 /* Дождаться, что в отправке не больше limit буферов (метка моделей — не буфер). */
@@ -928,6 +1036,10 @@ int bz_link_send_async (const uint32_t *words, uint32_t count)
 		tx_work = q2_core->signal_create ();
 		tx_done = q2_core->signal_create ();
 		ent_sig = q2_core->signal_create ();
+		sink_lock = q2_core->signal_create ();
+		if (sink_lock)
+			q2_core->signal_give (sink_lock);   /* замок свободен */
+		join_helping = 0;
 		tx_quit = tx_err = 0;
 		tq_put = tq_done = 0;
 		tq_jput = join_seen = 0;
@@ -940,7 +1052,7 @@ int bz_link_send_async (const uint32_t *words, uint32_t count)
 		 * у нас они в куче), в PSRAM: внутреннего ОЗУ на 16 КБ нет (свободно ~22 КБ). Не вышло — прежние 4 КБ,
 		 * модели тогда рисует игра. */
 		tx_big = 0;
-		if (tx_work && tx_done && ent_sig)
+		if (tx_work && tx_done && ent_sig && sink_lock)
 		{
 			if (q2_core->task_start (tx_task, (void *)1, 16384u | ZM_TASK_STACK_PSRAM, 3, 0) == ZM_OK)
 				tx_state = tx_big = 1;

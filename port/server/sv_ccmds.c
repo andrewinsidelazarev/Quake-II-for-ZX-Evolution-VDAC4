@@ -225,6 +225,10 @@ void CopyFile (char *src, char *dst)
 SV_CopySaveGame
 ================
 */
+// порт VDAC4 (28.11.2026): ESP пишет сохранение на карту Evo прямо из save/current и читает обратно
+// (esp/main/evo_fs.c) — копии всех файлов в памяти на ESP нет места. 1 — сделано крючком.
+int	(*SV_CopySaveGameHook) (char *src, char *dst);
+
 void SV_CopySaveGame (char *src, char *dst)
 {
 	char	name[MAX_OSPATH], name2[MAX_OSPATH];
@@ -232,6 +236,8 @@ void SV_CopySaveGame (char *src, char *dst)
 	char	*found;
 
 	Com_DPrintf("SV_CopySaveGame(%s, %s)\n", src, dst);
+	if (SV_CopySaveGameHook && SV_CopySaveGameHook (src, dst))
+		return;
 
 	SV_WipeSavegame (dst);
 

@@ -39,7 +39,8 @@ list(APPEND REF "${Q2_ROOT}/gpu/front/bz_front.c" "${CMAKE_CURRENT_LIST_DIR}/swi
 # compat.c — сама замена libc: compat.h подключает себе сам, с Q2ESP_COMPAT_IMPL (без макросов-подмен);
 # подставлять его ключом -include ей нельзя — макросы встали бы раньше её #define
 # snddma_esp.c — вывод звука прошивки (pcm_write) вместо null/snddma_null.c (25.11.2026)
-set(PLATFORM q2_app.c sys_esp.c vid_esp.c in_esp.c net_esp.c store_esp.c bz_link.c snddma_esp.c)
+# evo_fs.c — файлы игры на карте Evo через запускатель Z80: сохранения, config.cfg (28.11.2026)
+set(PLATFORM q2_app.c sys_esp.c vid_esp.c in_esp.c net_esp.c store_esp.c bz_link.c snddma_esp.c evo_fs.c)
 
 idf_component_register(SRCS ${PLATFORM} compat.c ${ENGINE} ${GAME} ${REF}
                        INCLUDE_DIRS "." "${Q2_ROOT}/measure")

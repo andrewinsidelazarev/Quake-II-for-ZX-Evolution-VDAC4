@@ -25,6 +25,8 @@
  */
 #include "q2esp.h"
 #include "../../port/qcommon/qcommon.h"
+void SCR_TitleReady (void);
+void SCR_TitlePreload (void);     /* port/client/cl_scrn.c: стартовый экран можно рисовать */
 
 #include <setjmp.h>
 
@@ -159,6 +161,8 @@ static void report_times (int frames, int ms)
 	perf_report (ms);
 }
 
+static char title_mode[2] = "1";      /* scr_title: '2' — Tang выводит TS-Config 4:3 (game_task) */
+
 static void game_task (void *arg)
 {
 	/* Командная строка Quake 2: пути — относительно хранилища (store_esp.c); экран — режим 12,
@@ -169,6 +173,9 @@ static void game_task (void *arg)
 	 * помещается и так; дальше всех — security и power2 (750), command (688). */
 	static char *argv[] = { "q2", "+set", "basedir", "q2", "+set", "sw_mode", "12",
 	                        "+set", "maxentities", "800",
+	                        /* стартовый экран с полосой до первой карты (cl_scrn.c, scr_title; 28.11.2026):
+	                         * 1 — на всю ширину, 2 — 4:3 в середине, как TS-Config у Tang (bz_link_open) */
+	                        "+set", "scr_title", title_mode,
 	                        /* звук смешивается на 0,3 с вперёд (у id 0,2): кадр на плате бывает 0,3–0,5 с,
 	                         * и с 0,2 звук рвался тишиной (плата 25.11, «q2: sound: … silence») */
 	                        "+set", "s_mixahead", "0.3", NULL };
@@ -181,6 +188,7 @@ static void game_task (void *arg)
 	{
 		if (bz_link_open (&version) != ZM_OK)
 			q2_esp_exit (2);
+		title_mode[0] = bz_tang_aspect43 ? '2' : '1';
 		q2_core->log ("q2: core on LINK, version %08x", (unsigned)version);
 		/* адрес кода — для перевода адреса сбоя в функцию по отладочной копии ELF (25.11.2026) */
 		q2_core->log ("q2: code anchor game_task %p", (void *)game_task);
@@ -189,6 +197,12 @@ static void game_task (void *arg)
 		q2_mem_report ("after init");
 		q2_level_init ();               /* область уровня — пока куча сплошная, до первой карты (sys_esp.c) */
 		BZ_AllocCmdBuffers ();          /* буферы команд — следом, внизу кучи, до первой карты (bz_front.c) */
+		/* память по шагам до первой карты (29.11.2026: на плате демо не влезло на ~15 КБ — кто сколько берёт) */
+		q2_mem_report ("cmd buffers");
+		SCR_TitlePreload ();            /* картинка zxtitle: загружена, ещё не нарисована */
+		q2_mem_report ("title picture");
+		SCR_TitleReady ();              /* стартовый экран — кадры с этого места (cl_scrn.c, scr_title) */
+		q2_mem_report ("after title");  /* первый кадр нарисован: что осталось в куче */
 		last = report = Sys_Milliseconds ();
 		for (;;)
 		{
@@ -204,6 +218,7 @@ static void game_task (void *arg)
 			if (now - report >= 5000)
 			{
 				report_times (frames, now - report);
+				IN_EvoLog (now - report);
 				frames = 0;
 				report = now;
 			}
@@ -211,6 +226,10 @@ static void game_task (void *arg)
 	}
 	q2_core->log ("q2: exit %d", exit_code);
 	bz_link_close ();
+	/* «Quit» из меню (выход 0 не по просьбе прошивки): запускателю Z80 — событие E7, он выгрузит приложение
+	 * (APP_STOP) и вернёт экран TS-Conf, дальше — сброс Evo, как у DOOM VDAC4 */
+	if (exit_code == 0 && !q2_stop_request)
+		q2_core->event (0xE7, NULL, 0, 1000);
 	task_running = 0;
 }
 
@@ -313,6 +332,8 @@ static int start (const zm_core_t *core)
 		return ZM_ERROR;
 	}
 	hot_load (core);                /* code_ram — лучше всего здесь, в start (zm_app.h) */
+	IN_EvoOpen ();                  /* замок ввода — до первого пакета Z80 (команда 0x75) */
+	q2_evo_open ();                 /* файлы игры на карте Evo — config.cfg читается уже в Qcommon_Init */
 	q2_stop_request = 0;
 	task_running = 1;
 	r = core->task_start (game_task, NULL, Q2_STACK | ZM_TASK_STACK_PSRAM_FIRST, 1, 1);
@@ -341,13 +362,20 @@ static void stop (void)
 	}
 }
 
-/* Команд Z80 у Quake 2 пока нет (клавиатура, мышь, загрузчик — следующие шаги). */
+/* Команды Z80 (28.11.2026). 0x75 — ввод Evo от своего запускателя Q2 (launcher/esp_app.asm):
+ * [джойстик Kempston, кнопки мыши, X, Y, байты PS/2 …] → ответ F5 [1 — принят] (in_esp.c). Формат — как у DOOM
+ * VDAC4. Запускатель ответ не ждёт и не разбирает: он только не даёт очереди ответов ESP переполниться. */
 static int command (uint8_t cmd, const uint8_t *data, uint16_t length)
 {
-	(void)cmd;
-	(void)data;
-	(void)length;
-	return ZM_ERROR;
+	uint8_t ok;
+
+	if (cmd == 0x74 || cmd == 0x76)  /* файлы игры на карте Evo: итог операции, порция записи (evo_fs.c) */
+		return q2_evo_command (cmd, data, length) ? ZM_OK : ZM_ERROR;
+	if (cmd != 0x75)
+		return ZM_ERROR;
+	ok = (uint8_t)IN_EvoCommand (data, length);
+	q2_core->reply (0xF5, &ok, 1);
+	return ZM_OK;
 }
 
 int main (int argc, char **argv)

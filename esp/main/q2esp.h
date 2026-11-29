@@ -35,6 +35,13 @@ void q2_esp_exit (int code) __attribute__((noreturn));
 /* просьба выгрузить приложение (stop): Sys_SendKeyEvents проверяет и выходит */
 extern volatile int q2_stop_request;
 
+/* ---------------------------------------------------------------- ввод Evo (in_esp.c) */
+void IN_EvoOpen (void);                              /* start: замок — до первого пакета Z80 */
+int  IN_EvoCommand (const uint8_t *p, unsigned n);   /* команда 0x75 от Z80: 1 — принят */
+void IN_EvoKeys (void);                              /* Sys_SendKeyEvents: клавиши — в Key_Event */
+void IN_EvoBinds (void);                             /* Sys_Init: раскладка Evo без своего config.cfg */
+void IN_EvoLog (int ms);                             /* журнал: ввод и состояние игры (раз в 5 с) */
+
 /* ---------------------------------------------------------------- хранилище файлов игры */
 /* Открыть файл хранилища по пути Quake 2 («./baseq2/pak0.pak»): дескриптор или NULL, *size — длина.
  * Читать — q2_store_read (сколько прочитано), закрыть — q2_store_close. */
@@ -71,10 +78,19 @@ int q2_mem_reclaim (void);
 /* Перебор файлов в памяти по образцу «save/current/» + «*» + «.sav» (для Sys_FindFirst): *iter — с 0;
  * возвращает имя или NULL. */
 const char *q2_mem_find (const char *pattern, int *iter);
+uint8_t *q2_mem_data (const char *name);              /* compat.c: данные файла в памяти */
+void q2_mem_truncate (const char *name, uint32_t n);
+/* evo_fs.c: файлы игры на карте Evo через запускатель Z80 (сохранения, config.cfg) */
+void q2_evo_open (void);                              /* start: замок — до первой операции */
+int  q2_evo_command (uint8_t cmd, const uint8_t *p, unsigned n);   /* команды Z80 0x74, 0x76 */
+void q2_evo_fetch (const char *path);                 /* q2_fopen: файла нет в памяти — с карты */
+void q2_evo_store_config (void);                      /* config.cfg — на карту, если поменялся */
+void q2_evo_hooks (void);                             /* Sys_Init: крючок сохранений */
 
 /* ---------------------------------------------------------------- LINK (bz_link.c) */
 /* Ядро «бомж-3D» на Tang: загрузить и проверить. ZM_OK — ядро на LINK, его VERSION — *version. */
 int  bz_link_open (uint32_t *version);
+extern int bz_tang_aspect43;                         /* TS-Config у Tang — 4:3 (заставка, q2_app.c) */
 /* Слова команд — в очередь ядра (ждёт места в очереди). ZM_OK или ZM_ERROR (LINK не работает). */
 int  bz_link_send (const uint32_t *words, uint32_t count);
 void bz_link_close (void);
