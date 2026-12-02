@@ -21,7 +21,7 @@ rm -rf "$out/obj"
 "$VB" --cc -O3 --x-assign fast --x-initial fast --noassert -Wno-fatal -Wno-lint -Wno-style \
     --top-module bz_gpu_sim --Mdir "$out/obj" \
     rtl/bz_ram.sv rtl/bz_div4.sv rtl/bz_raster.sv rtl/bz_pix.sv rtl/bz_memif.sv rtl/bz_core2.sv rtl/bz_gpu.sv \
-    rtl/bz_rdwin.sv rtl/vdac2/sd_bridge.sv rtl/tb/bz_gpu_sim.sv
+    rtl/bz_rdwin.sv rtl/bz_scan.sv rtl/vdac2/sd_bridge.sv rtl/tb/bz_gpu_sim.sv
 "$CC" -O2 -c -w -D_CRT_SECURE_NO_WARNINGS model/bomzh.c -o "$out/bomzh.o"
 "$CXX" -O2 -std=c++20 -w -D_CRT_SECURE_NO_WARNINGS -I"$out/obj" -I"$VR/include" -I"$VR/include/vltstd" -Imodel \
     "$out"/obj/*.cpp "$VR/include/verilated.cpp" "$VR/include/verilated_threads.cpp" \

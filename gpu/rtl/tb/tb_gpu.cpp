@@ -158,6 +158,14 @@ int main (int argc, char **argv)
 
 	uint64_t clk_cycles = 0;
 	int ph = 0;
+	// 01.12.2026: вывод bz_scan — такт точки 74,25 МГц: 11 тактов на 18 тактов clk_sd (121,5 МГц). Замер: сколько
+	// тактов clk идёт выборка строки (запрос → все 112 слов в буфере) и сколько запросов пришло, пока прошлая
+	// выборка ещё шла (строка не успела)
+	int pacc = 0;
+	uint64_t sc_t0 = 0, sc_n = 0, sc_late = 0, sc_max = 0, sc_over1 = 0, sc_over2 = 0, sc_sum = 0;
+	bool sc_on = false;
+	int sc_max_frame = -1;
+	int frame = 0;
 	// один такт clk_sd; clk — на каждом втором. Возвращает true, если был фронт clk
 	auto tick = [&] () -> bool {
 		const bool rise = ph == 0;
@@ -169,9 +177,36 @@ int main (int argc, char **argv)
 		ctl.sample (top, mem);
 		top->clk_sd = 0;
 		top->eval ();
+		if ((pacc += 11) >= 18) {
+			pacc -= 18;
+			top->pixel_clk = 1;
+			top->eval ();
+			top->pixel_clk = 0;
+			top->eval ();
+		}
 		ph ^= 1;
-		if (rise)
+		if (rise) {
 			clk_cycles++;
+			if (top->sc_fstart) {
+				if (top->sc_fbusy)
+					sc_late++;
+				sc_t0 = clk_cycles;
+				sc_on = true;
+				sc_n++;
+			} else if (sc_on && !top->sc_fbusy) {
+				const uint64_t d = clk_cycles - sc_t0;
+				sc_on = false;
+				sc_sum += d;
+				if (d > sc_max) {
+					sc_max = d;
+					sc_max_frame = frame;
+				}
+				if (d > 1350)
+					sc_over1++;
+				if (d > 2700)
+					sc_over2++;
+			}
+		}
 		return rise;
 	};
 
@@ -186,7 +221,6 @@ int main (int argc, char **argv)
 	// счётчики «стопа» конвейера точки (dbg_pix): ступень D (тексель), E (z), F (цвет)
 	uint64_t st_d = 0, st_e = 0, st_f = 0, px_out = 0;
 	uint64_t tot_px = 0;
-	int frame = 0;
 
 	// SPEC 0.4 (24.11.2026): копия SDRAM в окно (bz_rdwin) посреди рисования. Что копировать — кусок,
 	// записанный WRITE в прошлых порциях и не задетый этой (рисование пишет только кадры и z, WRITE — нет);
@@ -384,6 +418,10 @@ int main (int argc, char **argv)
 	        ctl.t ? 100.0 * ctl.busy / ctl.t : 0.0);
 	printf ("копий SDRAM в окно посреди рисования (SPEC 0.4): %llu, %llu байт — все совпали с моделью\n",
 	        (unsigned long long)rd_checks, (unsigned long long)rd_bytes);
+	printf ("вывод: выборок строк %llu, в среднем %.0f тактов clk, худшая %llu (кадр %d); дольше строки HDMI (1350) — %llu, "
+	        "дольше двух (2700) — %llu; запрос, пока прошлая выборка шла, — %llu\n",
+	        (unsigned long long)sc_n, sc_n ? (double)sc_sum / sc_n : 0.0, (unsigned long long)sc_max, sc_max_frame,
+	        (unsigned long long)sc_over1, (unsigned long long)sc_over2, (unsigned long long)sc_late);
 	top->final ();
 	delete top;
 	bz_free (model);

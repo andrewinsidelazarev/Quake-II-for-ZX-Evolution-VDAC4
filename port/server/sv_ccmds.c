@@ -1027,8 +1027,43 @@ void SV_ServerCommand_f (void)
 SV_InitOperatorCommands
 ==================
 */
+/*
+==================
+SV_SetPos_f — порт VDAC4 (01.12.2026): «setpos x y z» — игрок в точку (одиночная игра). Для стенда ПК: трасса
+кадров с того места на карте, где на плате видна ошибка (вода base1), без прохода туда вручную.
+==================
+*/
+static void SV_SetPos_f (void)
+{
+	edict_t	*ent;
+	int		i;
+
+	if (Cmd_Argc () < 4 || sv.state != ss_game || maxclients->value > 1)
+	{
+		Com_Printf ("usage: setpos <x> <y> <z> [yaw [pitch]]  (single player)\n");
+		return;
+	}
+	ent = EDICT_NUM(1);
+	if (!ent->inuse || !ent->client)
+		return;
+	for (i = 0; i < 3; i++)
+	{
+		ent->s.origin[i] = (float)atof (Cmd_Argv (1 + i));
+		ent->client->ps.pmove.origin[i] = (short)(ent->s.origin[i] * 8);
+		ent->client->ps.pmove.velocity[i] = 0;
+	}
+	/* 02.12.2026: взгляд — как у телепорта id: delta_angles = нужный угол − угол из команд клиента (эмулятор: камеру
+	 * на воду без мыши) */
+	if (Cmd_Argc () > 4)
+		ent->client->ps.pmove.delta_angles[YAW] = ANGLE2SHORT (atof (Cmd_Argv (4))) - svs.clients[0].lastcmd.angles[YAW];
+	if (Cmd_Argc () > 5)
+		ent->client->ps.pmove.delta_angles[PITCH] = ANGLE2SHORT (atof (Cmd_Argv (5))) - svs.clients[0].lastcmd.angles[PITCH];
+	SV_LinkEdict (ent);
+}
+
 void SV_InitOperatorCommands (void)
 {
+	Cmd_AddCommand ("setpos", SV_SetPos_f);		// порт VDAC4: стенд ПК (вода base1)
 	Cmd_AddCommand ("heartbeat", SV_Heartbeat_f);
 	Cmd_AddCommand ("kick", SV_Kick_f);
 	Cmd_AddCommand ("status", SV_Status_f);

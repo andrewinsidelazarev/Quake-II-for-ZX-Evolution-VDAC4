@@ -40,7 +40,11 @@ module bz_gpu_sim (
     input  wire [7:0]  rd_len,
     output wire        rd_busy,
     input  wire [9:0]  win_raddr,
-    output wire [31:0] win_rdata
+    output wire [31:0] win_rdata,
+    // 01.12.2026: вывод bz_scan (как в bz_top: первый в арбитре) — свой такт точки; стенду — его выборки строк
+    input  wire        pixel_clk,
+    output wire        sc_fstart,
+    output wire        sc_fbusy
 );
     wire        g_req, g_we, m_we, m_ack, m_wr_take, m_rd_valid, init_done;
     wire [20:0] g_addr, m_addr;
@@ -50,12 +54,18 @@ module bz_gpu_sim (
     localparam [2:0] TAG_RB = 3'b110;
     wire        rb_req, rb_ack, rb_rd_valid;
     wire [20:0] rb_addr;
+    localparam [2:0] TAG_SCAN = 3'b000;
+    wire        sc_req, sc_ack, sc_rd_valid;
+    wire [20:0] sc_addr;
+    wire        sel_rb = !sc_req && rb_req;
     reg         rb_sel_q;
-    always @(posedge clk) rb_sel_q <= rst ? 1'b0 : rb_req;
-    assign m_req  = rb_req || g_req;
-    assign m_we   = rb_req ? 1'b0 : g_we;
-    assign m_addr = rb_req ? rb_addr : g_addr;
-    assign m_tag  = rb_req ? TAG_RB : g_tag;
+    always @(posedge clk) rb_sel_q <= rst ? 1'b0 : sel_rb;
+    assign m_req  = sc_req || rb_req || g_req;
+    assign m_we   = (sc_req || rb_req) ? 1'b0 : g_we;
+    assign m_addr = sc_req ? sc_addr : rb_req ? rb_addr : g_addr;
+    assign m_tag  = sc_req ? TAG_SCAN : rb_req ? TAG_RB : g_tag;
+    assign sc_ack      = m_ack && m_ack_tag == TAG_SCAN;
+    assign sc_rd_valid = m_rd_valid && m_rd_tag == TAG_SCAN;
     assign rb_ack      = m_ack && m_ack_tag == TAG_RB && rb_sel_q;
     assign rb_rd_valid = m_rd_valid && m_rd_tag == TAG_RB;
     bz_rdwin rdwin (
@@ -82,6 +92,16 @@ module bz_gpu_sim (
         .shown_fb(shown_fb), .shown_blend(shown_blend), .frame_pulse(frame_pulse), .swap_ack(swap_ack),
         .bad_cmd(bad_cmd), .mark(mark), .pal_we(pal_we), .pal_addr(pal_addr), .pal_data(pal_data),
         .idle(idle), .dbg_pix(dbg_pix)
+    );
+
+    bz_scan scan (
+        .clk(clk), .rst_n(!rst),
+        .shown_fb(shown_fb), .frame_pulse(frame_pulse), .shown_blend(shown_blend), .swap_ack(),
+        .pal_we(pal_we), .pal_addr(pal_addr), .pal_data(pal_data), .size(2'd0),
+        .b_req(sc_req), .b_addr(sc_addr), .b_ack(sc_ack), .b_rd_valid(sc_rd_valid), .b_rd_data(m_rd_data),
+        .pixel_clk(pixel_clk), .prst_n(!rst),
+        .r(), .g(), .b(), .de(), .hs(), .vs(),
+        .dbg_fstart(sc_fstart), .dbg_fbusy(sc_fbusy)
     );
 
     sd_bridge #(.TAGW(3), .PREFETCH_HEAD(1'b1)) bridge (     // как в bz_top

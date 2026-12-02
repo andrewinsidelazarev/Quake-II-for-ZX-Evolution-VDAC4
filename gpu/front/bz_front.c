@@ -2253,8 +2253,9 @@ void BZ_Fill (int x, int y, int w, int h, int c)
 }
 
 /* 28.11.2026: на плате меню не появлялось (кадры шли, на экране — прежний кадр), в эмуляторе — есть. Картинки
- * (PIC) ядро на плате рисует, под подозрением затемнение (FILL с битом 1). bz_fade 0 — меню без затемнения:
- * проверка на плате; на ESP по умолчанию 0, на ПК 1 (сверка с трассами). */
+ * (PIC) ядро на плате рисует, под подозрением затемнение (FILL с битом 1). bz_fade 0 — меню без затемнения.
+ * 01.12.2026: подозрение снято — меню «пропадало» из-за пустого меню VIDEO (esp/main/vid_esp.c), затемнение на стенде
+ * RTL совпадает с моделью; без него под меню читается игра и «PAUSED» (снимки платы). По умолчанию 1 везде. */
 static cvar_t *bz_fade_cv;
 
 void BZ_FadeScreen (void)
@@ -2348,11 +2349,7 @@ int BZ_Enabled (void)
 void BZ_Init (void)
 {
 	bz_enable_cv = ri.Cvar_Get ("bz_enable", "1", 0);
-#ifdef BZ_ESP
-	bz_fade_cv = ri.Cvar_Get ("bz_fade", "0", 0);
-#else
 	bz_fade_cv = ri.Cvar_Get ("bz_fade", "1", 0);
-#endif
 	bz_dump_cv = ri.Cvar_Get ("bz_dump", "0", 0);
 	bz_clear_cv = ri.Cvar_Get ("bz_clear", "251", 0);
 	bz_trace_cv = ri.Cvar_Get ("bz_trace", "0", 0);

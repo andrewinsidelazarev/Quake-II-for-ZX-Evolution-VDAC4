@@ -346,6 +346,13 @@ static int Q2M_Scenario (int frame)
 	case SC_DEMO:
 		if (sc_state == 0)
 		{
+			/* 01.12.2026: Q2M_LOAD=ячейка — вместо демо загрузить сохранение (save/<ячейка> в gamedir), например
+			 * сохранение с платы (распакованное из SAVEn.Q2S) — трасса для стенда RTL с того же места */
+			const char *load = getenv ("Q2M_LOAD");
+
+			if (load && load[0])
+				Cbuf_AddText (load[0] == '!' ? va ("%s\n", load + 1) : va ("load %s\n", load));	/* «!map base1» — команда как есть */
+			else
 			Cbuf_AddText (va ("demomap %s\n", sc_demo));
 			sc_state = 1;
 			sc_wait = 0;
@@ -375,10 +382,26 @@ static int Q2M_Scenario (int frame)
 			static int demo_frame;
 			const char *at = getenv ("Q2M_MENU_AT"), *len = getenv ("Q2M_MENU_FOR");
 
+			/* 01.12.2026: Q2M_CMD_AT=N, Q2M_CMD="команды" — на N-м кадре игры выполнить (например setpos), Q2M_YAW,
+			 * Q2M_PITCH — взгляд (cl.viewangles, с этого кадра), Q2M_STOP_AT=M — на M-м кадре конец */
+			const char *cat = getenv ("Q2M_CMD_AT"), *cmd = getenv ("Q2M_CMD"), *stop = getenv ("Q2M_STOP_AT");
+			const char *yaw = getenv ("Q2M_YAW"), *pitch = getenv ("Q2M_PITCH");
+
 			demo_frame++;
 			if (at && demo_frame == atoi (at))
 				Cbuf_AddText ("menu_main\n");
 			if (at && demo_frame >= atoi (at) + (len ? atoi (len) : 30))
+				return 0;
+			if (cat && cmd && demo_frame == atoi (cat))
+				Cbuf_AddText (va ("%s\n", cmd));
+			if (cat && demo_frame >= atoi (cat))
+			{
+				if (yaw)
+					cl.viewangles[YAW] = (float)atof (yaw);
+				if (pitch)
+					cl.viewangles[PITCH] = (float)atof (pitch);
+			}
+			if (stop && demo_frame >= atoi (stop))
 				return 0;
 		}
 		return 1;

@@ -41,7 +41,9 @@ ROOT = Path(__file__).resolve().parents[1]                        # E:/zx/Quake2
 VDAC4_NET = Path(r'E:\zx\Tang Nano 20k VDAC\VDAC4\ESP32 S3 Zero N8R8\Network')
 SPG_SRC = VDAC4_NET / 'ESP App SPG'
 LAUNCHER = ROOT / 'launcher' / 'esp_app.asm'   # свой запускатель Q2: ввод Evo (28.11.2026)
-FAT32 = VDAC4_NET / 'shared' / 'fat32'
+# драйвер FAT32 — своя копия (01.12.2026, третьи стороны — third_party/fat32/README.md): коммит 068eea7 исходного
+# репозитория FAT32-Driver-ZX-Evolution; копия в VDAC4 (shared/fat32) старше — e728390
+FAT32 = ROOT / 'third_party' / 'fat32'
 SPGBLD_DIR = VDAC4_NET / 'ZiFi SPG' / '_spg'
 SJASM = Path(os.environ.get('SJASMPLUS', r'E:\zx\z80\zuma\sjasmplus.exe'))
 STAGE = Path(r'E:\zx\cache\tmp\q2esp\package')
@@ -49,7 +51,8 @@ STAGE = Path(r'E:\zx\cache\tmp\q2esp\package')
 # Gowin в gpu/rtl/release (раньше — сборка d прямо из стадии в кэше, ядро 0.01)
 # Ядро 0.03 (24.11.2026): FIFO_FREE в коде Грея (LINK 0x1C), запись цвета в F без adv — тайминг
 # Ядро 0.04 (27.11.2026): ножницы растеризатора со знаком (вершины левее окна), ступень H кэша текстур — тайминг
-DEFAULT_CORE = ROOT / 'gpu' / 'rtl' / 'release' / '0.04' / 'Q2.BIN'
+# Ядро 0.05 (02.12.2026): вывод — строка 0 в гашении, строка источника один раз и заранее, запрос не рвёт выборку
+DEFAULT_CORE = ROOT / 'gpu' / 'rtl' / 'release' / '0.05' / 'Q2.BIN'
 DIST = ROOT / 'dist' / 'Q2'
 SPG_NAME = '_Q2.SPG'              # имя запускателя на карте Evo (первым в списке Wild Commander)
 
@@ -291,9 +294,14 @@ def main() -> int:
         copy(hot_src, STAGE / 'Q2HOT.ELF')
         hot = ['+' + str(STAGE / 'Q2HOT.ELF')]
 
-    run([sys.executable, FAT32 / 'build.py'], cwd=FAT32, env=env)          # драйвер FAT32, если устарел
+    run([sys.executable, FAT32 / 'build.py'], cwd=FAT32, env=env)          # драйвер FAT32 (third_party/fat32)
     print(run([sys.executable, SPG_SRC / 'prep.py', elf, core, *hot, *data, '--out', STAGE / 'build'],
               cwd=SPG_SRC, env=env).strip())
+    # 01.12.2026: prep.py кладёт в стадию образы драйвера из копии VDAC4 (shared/fat32, коммит e728390) — их место
+    # занимает наш, новее (third_party/fat32: запись серией CMD25, поиск места, каталог). Входы и адреса рабочей
+    # страницы те же (README копии).
+    for part in ('fat32.bin', 'fat32-work.bin'):
+        shutil.copyfile(FAT32 / 'build' / part, STAGE / 'build' / part)
     # свой запускатель Q2 (28.11.2026): общий esp_app.asm + ввод Evo (launcher/esp_app.asm); app_dir.asm,
     # app_data.asm — из общего (--inc SPG_SRC)
     shutil.copyfile(LAUNCHER, STAGE / 'esp_app.asm')       # INCLUDE "build/…" — рядом

@@ -419,7 +419,8 @@ module bz_top (
         .pal_we(pal_we), .pal_addr(pal_addr), .pal_data(pal_data), .size(size),
         .b_req(sc_req), .b_addr(sc_addr), .b_ack(sc_ack), .b_rd_valid(sc_rd_valid), .b_rd_data(sd_rd_data),
         .pixel_clk(pixel_clk), .prst_n(rst_pix_n),
-        .r(vr), .g(vg), .b(vb), .de(vde), .hs(vhs), .vs(vvs)
+        .r(vr), .g(vg), .b(vb), .de(vde), .hs(vhs), .vs(vvs),
+        .dbg_fstart(), .dbg_fbusy()             // только стенду tb_gpu
     );
 
     // hdmi_tx — кодирует точки в слова TMDS (8 бит → 10) и раз в кадр вставляет пакет AVI InfoFrame:
@@ -504,7 +505,7 @@ module bz_top (
             lk_rd_data = rb_q;                                           // окно 0x1000…0x1FFC
         else case (lk_rd_addr)
             12'h000: lk_rd_data = 32'h5644_4334;                         // «VDC4»
-            12'h001: lk_rd_data = {8'h51, 8'h01, 16'h0004};              // 'Q', LINK 1, версия 0.04 (ножницы со знаком)
+            12'h001: lk_rd_data = {8'h51, 8'h01, 16'h0005};              // 'Q', LINK 1, версия 0.05 (строка 0 кадра — в гашении)
             12'h002: lk_rd_data = {25'd0, rd_busy, msel_s[2], armed, boot_req, mem_ready, bad_cmd, fifo_ovf};
             12'h003: lk_rd_data = {20'd0, fifo_free};
             12'h007: lk_rd_data = {8'h47, 12'd0, free_gray_q};          // FREE_GRAY (0.03)

@@ -861,6 +861,11 @@ ESP = {
         ('\t\tmemset( d_pzbuffer, 0xff, vid.width * vid.height * sizeof( d_pzbuffer[0] ) );\n',
          '#ifndef BZ_ESP\t// ref_esp: z-буфер у ядра Tang\n'
          '\t\tmemset( d_pzbuffer, 0xff, vid.width * vid.height * sizeof( d_pzbuffer[0] ) );\n#endif\n'),
+        # 01.12.2026, плата: под водой id рисует вид в буфер волны 320×240 (r_warpbuffer) и переносит его волнами
+        # (D_WarpScreen) — у адаптера кадр рисует ядро прямо в кадр, переноса нет: вид ложился в окно 320 точек, справа
+        # и сверху оставался прошлый кадр (полосы). Волны нет — вид на весь экран, как над водой; оттенок воды — вспышкой.
+        ('\tif (sw_waterwarp->value && (r_newrefdef.rdflags & RDF_UNDERWATER) )\n',
+         '\tif (0 && sw_waterwarp->value && (r_newrefdef.rdflags & RDF_UNDERWATER) )\t// ref_esp: волны нет\n'),
     ],
     'r_draw.c': [
         # 2D: после команды адаптера — выйти, в память кадра id не рисовать

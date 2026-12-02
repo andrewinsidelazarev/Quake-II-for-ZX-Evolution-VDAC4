@@ -425,10 +425,8 @@ void Menu_DrawStatusBar( const char *string )
 		Draw_Fill( 0, VID_HEIGHT-8, VID_WIDTH, 8, 4 );
 		Menu_DrawString( col*8, VID_HEIGHT - 8, string );
 	}
-	else
-	{
-		Draw_Fill( 0, VID_HEIGHT-8, VID_WIDTH, 8, 0 );
-	}
+	/* порт VDAC4, 01.12.2026: подсказки нет — ничего (у id строка 8 точек закрашивалась чёрным: на плате под меню
+	   OPTIONS — чёрная полоса снизу поверх строки состояния игры) */
 }
 
 void Menu_DrawString( int x, int y, const char *string )
