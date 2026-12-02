@@ -8,6 +8,13 @@
 Port of Quake II to ZX Evolution with the VDAC4 board: the ESP32-S3 runs the game and prepares frames, the
 Tang Nano 20K FPGA draws them with its own 3D core and outputs HDMI. Game data (pak files) is not included.
 
+## Статья на сайте / Article
+
+- По-русски: [Quake II для ZX Evolution / VDAC4](https://zx-evolution.com/our-products/quake-2-vdac4/) — как
+  устроен порт, управление, установка, скачать.
+- In English: [Quake II for ZX Evolution / VDAC4](https://zx-evolution.com/en/our-products-en/quake-2-vdac4-en/) —
+  how the port works, controls, installation, download.
+
 ## Что где
 
 | Папка | Что | Лицензия |
