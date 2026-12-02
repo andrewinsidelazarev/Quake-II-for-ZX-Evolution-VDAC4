@@ -1,5 +1,7 @@
 # Quake II для ZX Evolution + VDAC4
 
+![Quake II — ZX Evolution + VDAC4: загрузочный экран](docs/title.jpg)
+
 Порт Quake II на ZX Evolution с платой VDAC4: ESP32-S3 (N8R8) считает игру и готовит кадр, ПЛИС Tang Nano 20K
 рисует его своим ядром «бомж-3D» и выводит на HDMI, Z80 Evo запускает всё и читает файлы с карты.
 
@@ -18,6 +20,7 @@ Tang Nano 20K FPGA draws them with its own 3D core and outputs HDMI. Game data (
 | `gpu/rtl/` | ядро ПЛИС «бомж-3D» (SystemVerilog, Gowin), стенды Verilator, выпуски `release/` | MIT (`LICENSE`) |
 | `gpu/model/`, `gpu/SPEC.md` | модель ядра на C и формат команд | MIT |
 | `tools/` | сборка пакета, разбор трасс и замеров | MIT |
+| `assets/`, `docs/` | заставка (исходник), картинки страницы репозитория: заглавная и для соцсетей (1280×640) | — |
 | `GPU.md`, `PLAN.md`, `REPORT.md`, `PROGRESS.md` | устройство, план, отчёт, журнал работы | MIT |
 
 Q2.ELF собирается из `port/` и `esp/`, поэтому он и пакет `dist/Q2` распространяются под GPL v2.
