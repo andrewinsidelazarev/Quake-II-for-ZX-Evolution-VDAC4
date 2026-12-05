@@ -522,15 +522,54 @@ void CMod_LoadAreaPortals (lump_t *l)
 CMod_LoadVisibility
 =================
 */
+/*
+ * Порт VDAC4 (03.12.2026): строки видимости — в SDRAM ядра ESP. Пользователь: «Видимость в SDRAM». Тяжёлые
+ * карты (bunk1, city3, lab) не помещались в PSRAM ESP, а сжатая видимость — 100–350 КБ на карту. Рендер ESP
+ * ставит крючки: CM_VisStoreHook кладёт lump целиком в SDRAM (1 — легло), CM_VisReadHook отдаёт кусок с
+ * места offset (кэш в PSRAM; годен до следующего вызова). Здесь остаётся только заголовок: число кластеров и
+ * смещения строк (8 байт на кластер). Нет крючков или места — lump целиком в памяти, как у id.
+ */
+int			(*CM_VisStoreHook) (const byte *data, int bytes);
+const byte	*(*CM_VisReadHook) (int offset, int bytes);
+static int	cm_vis_sd;		// 1 — строки видимости в SDRAM (CM_VisData)
+static void	*CM_Table (int count, int size);	// ниже: таблица в области уровня ESP или в зоне
+
+// Сжатая строка видимости с места offset (смещение из bitofs): в памяти — как у id, в SDRAM — через кэш
+const byte *CM_VisData (int offset)
+{
+	int		max;
+
+	if (!cm_vis_sd)
+		return map_visibility + offset;
+	max = 2 * ((numclusters + 7) >> 3) + 2;		// сжатая строка не длиннее: ноль — 2 байта, остальное — 1
+	if (max > numvisibility - offset)
+		max = numvisibility - offset;
+	return CM_VisReadHook (offset, max);
+}
+
 void CMod_LoadVisibility (lump_t *l)
 {
-	int		i;
+	int		i, head;
 
 	numvisibility = l->filelen;
 	if (l->filelen > MAX_MAP_VISIBILITY)
 		Com_Error (ERR_DROP, "Map has too large visibility lump");
 
-	memcpy (map_visibility, cmod_base + l->fileofs, l->filelen);
+	cm_vis_sd = 0;
+	head = l->filelen >= 4 ? 4 + 8 * LittleLong (*(int *)(cmod_base + l->fileofs)) : 0;
+	if (CM_VisStoreHook && head > 4 && head <= l->filelen
+		&& CM_VisStoreHook (cmod_base + l->fileofs, l->filelen))
+	{
+		map_visibility = CM_Table (head, 1);	// здесь — только заголовок
+		memcpy (map_visibility, cmod_base + l->fileofs, head);
+		cm_vis_sd = 1;
+	}
+	else
+	{
+		map_visibility = CM_Table (l->filelen > (int)sizeof(dvis_t) ? l->filelen : (int)sizeof(dvis_t), 1);
+		memcpy (map_visibility, cmod_base + l->fileofs, l->filelen);
+	}
+	map_vis = (dvis_t *)map_visibility;
 
 	map_vis->numclusters = LittleLong (map_vis->numclusters);
 	for (i=0 ; i<map_vis->numclusters ; i++)
@@ -552,7 +591,31 @@ void CMod_LoadEntityString (lump_t *l)
 	if (l->filelen > MAX_MAP_ENTSTRING)
 		Com_Error (ERR_DROP, "Map has too large entity lump");
 
+	// порт VDAC4, 03.12.2026: таблица заводится здесь — последним куском области уровня ESP (CM_FreeEntityString)
+	map_entitystring = CM_Table (l->filelen + 1, 1);
 	memcpy (map_entitystring, cmod_base + l->fileofs, l->filelen);
+}
+
+/*
+ * Порт VDAC4 (03.12.2026): строка сущностей — 50–105 КБ на карту, а нужна только серверу на расстановке
+ * объектов (SV_SpawnServer → SpawnEntities). Пользователь: «Строку сущностей». Она — последний кусок
+ * таблиц столкновений в области уровня ESP; после расстановки CM_LevelFreeLastHook возвращает её место, и
+ * его получает карта рендера. Та же карта ещё раз без перезагрузки (CM_LoadMap ниже) строку не найдёт —
+ * поэтому после возврата (cm_ents_freed) она читается из файла заново (CM_ReloadEntityString). Без крючка —
+ * всё как у id.
+ */
+int		(*CM_LevelFreeLastHook) (void *p);
+static int	cm_ents_freed;
+
+void CM_FreeEntityString (void)
+{
+	if (CM_LevelFreeLastHook && numentitychars && map_entitystring != none_entitystring
+		&& CM_LevelFreeLastHook (map_entitystring))
+	{
+		map_entitystring = none_entitystring;
+		map_entitystring[0] = 0;
+		cm_ents_freed = 1;
+	}
 }
 
 
@@ -630,9 +693,10 @@ static void CM_AllocTables (dheader_t *h)
 	map_nodes = CM_Table (CM_COUNT (LUMP_NODES, dnode_t) + 6, sizeof(cnode_t));
 	map_areas = CM_Table (CM_COUNT (LUMP_AREAS, darea_t), sizeof(carea_t));
 	map_areaportals = CM_Table (CM_COUNT (LUMP_AREAPORTALS, dareaportal_t), sizeof(dareaportal_t));
-	map_visibility = CM_Table (vis > (int)sizeof(dvis_t) ? vis : (int)sizeof(dvis_t), 1);
-	map_vis = (dvis_t *)map_visibility;
-	map_entitystring = CM_Table (h->lumps[LUMP_ENTITIES].filelen + 1, 1);
+	(void)vis;		// порт VDAC4, 03.12.2026: таблицу видимости заводит CMod_LoadVisibility (бывает в SDRAM)
+	map_visibility = (byte *)none_visibility;
+	map_vis = (dvis_t *)none_visibility;
+	map_entitystring = none_entitystring;	// порт VDAC4, 03.12.2026: заводит CMod_LoadEntityString
 #undef	CM_COUNT
 }
 
@@ -676,6 +740,40 @@ static void CM_Lump (FILE *f, int base, void (*load) (lump_t *l), lump_t *l)
 	if (!CM_LevelScratchFreeHook || !CM_LevelScratchFreeHook (part))
 		FS_FreeFile (part);
 	CM_Progress (l->filelen);
+}
+
+/*
+ * Порт VDAC4 (05.12.2026): та же карта ещё раз (загрузка сохранения на ней), а строку сущностей после
+ * расстановки уже отдали (CM_FreeEntityString) — из файла карты читается только она. До этого (03.12) карта
+ * столкновений тогда грузилась целиком: сброс области уровня ESP затирал карту рендера, которая с тем же
+ * именем не перегружается, — плата: после загрузки SAVE0 на base3 «всё глючит», мир 1150 мс на кадр.
+ */
+static void CM_ReloadEntityString (char *name)
+{
+	FILE		*f;
+	byte		*buf;
+	dheader_t	header;
+	lump_t		l;
+	int			length, base;
+
+	length = FS_FOpenFile (name, &f);
+	if (!f)
+		Com_Error (ERR_DROP, "Couldn't load %s", name);
+	if (length < (int)sizeof(dheader_t))
+		Com_Error (ERR_DROP, "CM_LoadMap: %s is too short", name);
+	base = ftell (f);
+	buf = FS_ReadPart (f, base, 0, sizeof(dheader_t));
+	header = *(dheader_t *)buf;
+	FS_FreeFile (buf);
+	l.fileofs = LittleLong (header.lumps[LUMP_ENTITIES].fileofs);
+	l.filelen = LittleLong (header.lumps[LUMP_ENTITIES].filelen);
+	if (l.filelen < 0 || l.fileofs < 0 || l.fileofs + l.filelen > length)
+		Com_Error (ERR_DROP, "CM_LoadMap: %s has a bad entity lump", name);
+	cm_read = 0;
+	cm_total = l.filelen;
+	CM_Lump (f, base, CMod_LoadEntityString, &l);
+	FS_FCloseFile (f);
+	cm_ents_freed = 0;
 }
 
 /*
@@ -727,6 +825,8 @@ cmodel_t *CM_LoadMap (char *name, qboolean clientload, unsigned *checksum)
 		*checksum = last_checksum;
 		if (!clientload)
 		{
+			if (cm_ents_freed)		// порт VDAC4, 05.12.2026: строку сущностей уже отдали — только её заново
+				CM_ReloadEntityString (name);
 			memset (portalopen, 0, sizeof(portalopen));
 			FloodAreaConnections ();
 		}
@@ -738,6 +838,7 @@ cmodel_t *CM_LoadMap (char *name, qboolean clientload, unsigned *checksum)
 
 	// free old stuff
 	CM_FreeTables ();		// порт VDAC4: таблицы прежней карты
+	cm_ents_freed = 0;
 	numplanes = 0;
 	numnodes = 0;
 	numleafs = 0;
@@ -1773,7 +1874,7 @@ byte	*CM_ClusterPVS (int cluster)
 	if (cluster == -1)
 		memset (pvsrow, 0, (numclusters+7)>>3);
 	else
-		CM_DecompressVis (map_visibility + map_vis->bitofs[cluster][DVIS_PVS], pvsrow);
+		CM_DecompressVis ((byte *)CM_VisData (map_vis->bitofs[cluster][DVIS_PVS]), pvsrow);
 	return pvsrow;
 }
 
@@ -1782,7 +1883,7 @@ byte	*CM_ClusterPHS (int cluster)
 	if (cluster == -1)
 		memset (phsrow, 0, (numclusters+7)>>3);
 	else
-		CM_DecompressVis (map_visibility + map_vis->bitofs[cluster][DVIS_PHS], phsrow);
+		CM_DecompressVis ((byte *)CM_VisData (map_vis->bitofs[cluster][DVIS_PHS]), phsrow);
 	return phsrow;
 }
 

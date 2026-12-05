@@ -133,6 +133,14 @@ void SV_CheckForSavegame (void)
 
 	fclose (f);
 
+	// порт VDAC4, 05.12.2026: запись уровня от другой сборки (или старая, без метки) не читается — она роняла
+	// ESP; уровень остаётся таким, каким его только что расставили (sv_ccmds.c, SV_LevelFileOurs)
+	if (!SV_LevelFileOurs ())
+	{
+		Com_Printf ("%s: level record from another build of the game - the level starts anew.\n", sv.name);
+		return;
+	}
+
 	SV_ClearWorld ();
 
 	// get configstrings and areaportals
@@ -258,6 +266,7 @@ void SV_SpawnServer (char *server, char *spawnpoint, server_state_t serverstate,
 
 	// load and spawn all other entities
 	ge->SpawnEntities ( sv.name, CM_EntityString(), spawnpoint );
+	CM_FreeEntityString ();		// порт VDAC4, 03.12.2026: строка разобрана — её место в памяти ESP — карте рендера
 
 	// run two frames to allow everything to settle
 	ge->RunFrame ();

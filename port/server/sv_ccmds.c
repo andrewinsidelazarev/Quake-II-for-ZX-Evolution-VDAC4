@@ -276,6 +276,57 @@ void SV_CopySaveGame (char *src, char *dst)
 
 
 /*
+ * Порт VDAC4 (05.12.2026): метка сборки (Q2_SAVE_ID, q_shared.h). В файлах сохранения id — смещения кода и данных
+ * игры внутри модуля; после пересборки Q2.ELF они другие, и чужое сохранение роняло ESP. Плата: сохранение
+ * новой сборки несло запись base2 от прошлой (записи уровней переходят из сохранения в сохранение), возврат
+ * на base2 — LoadProhibited. Пользователь: «Да, сделай» (защита от сохранений другой сборки).
+ *   Запись уровня (.sv2) начинается с «Q2ID» и метки (20 байт). Чужую или старую, без метки, SV_CheckForSavegame
+ *   не читает — уровень остаётся расставленным заново.
+ *   Сохранение целиком сверяет SV_Loadgame_f по game.ssv (метку туда пишет WriteGame) и чужое не загружает.
+ */
+#define SV_MARK_LEN	20
+
+static void SV_SaveMark (char *mark)
+{
+	memset (mark, 0, SV_MARK_LEN);
+	memcpy (mark, "Q2ID", 4);
+	strncpy (mark + 4, Q2_SAVE_ID, SV_MARK_LEN - 5);
+}
+
+// запись уровня sv.name в save/current сделана этой сборкой
+qboolean SV_LevelFileOurs (void)
+{
+	char	name[MAX_OSPATH], mark[SV_MARK_LEN], have[SV_MARK_LEN];
+	FILE	*f;
+
+	Com_sprintf (name, sizeof(name), "%s/save/current/%s.sv2", FS_Gamedir(), sv.name);
+	f = fopen (name, "rb");
+	if (!f)
+		return false;
+	memset (have, 0, sizeof(have));
+	fread (have, 1, sizeof(have), f);
+	fclose (f);
+	SV_SaveMark (mark);
+	return !memcmp (mark, have, sizeof(mark));
+}
+
+// сохранение save/<dir> (game.ssv) сделано этой сборкой
+static qboolean SV_GameFileOurs (char *dir)
+{
+	char	name[MAX_OSPATH], str[16];
+	FILE	*f;
+
+	Com_sprintf (name, sizeof(name), "%s/save/%s/game.ssv", FS_Gamedir(), dir);
+	f = fopen (name, "rb");
+	if (!f)
+		return false;
+	memset (str, 0, sizeof(str));
+	fread (str, 1, sizeof(str), f);
+	fclose (f);
+	return !strncmp (str, Q2_SAVE_ID, sizeof(str));
+}
+
+/*
 ==============
 SV_WriteLevelFile
 
@@ -284,6 +335,7 @@ SV_WriteLevelFile
 void SV_WriteLevelFile (void)
 {
 	char	name[MAX_OSPATH];
+	char	mark[SV_MARK_LEN];
 	FILE	*f;
 
 	Com_DPrintf("SV_WriteLevelFile()\n");
@@ -295,6 +347,8 @@ void SV_WriteLevelFile (void)
 		Com_Printf ("Failed to open %s\n", name);
 		return;
 	}
+	SV_SaveMark (mark);		// порт VDAC4, 05.12.2026: метка сборки
+	fwrite (mark, sizeof(mark), 1, f);
 	fwrite (sv.configstrings, sizeof(sv.configstrings), 1, f);
 	CM_WritePortalState (f);
 	fclose (f);
@@ -312,6 +366,7 @@ SV_ReadLevelFile
 void SV_ReadLevelFile (void)
 {
 	char	name[MAX_OSPATH];
+	char	mark[SV_MARK_LEN];
 	FILE	*f;
 
 	Com_DPrintf("SV_ReadLevelFile()\n");
@@ -323,6 +378,7 @@ void SV_ReadLevelFile (void)
 		Com_Printf ("Failed to open %s\n", name);
 		return;
 	}
+	FS_Read (mark, sizeof(mark), f);	// порт VDAC4, 05.12.2026: метка сборки (сверена в SV_CheckForSavegame)
 	FS_Read (sv.configstrings, sizeof(sv.configstrings), f);
 	CM_ReadPortalState (f);
 	fclose (f);
@@ -628,6 +684,16 @@ void SV_Loadgame_f (void)
 	fclose (f);
 
 	SV_CopySaveGame (Cmd_Argv(1), "current");
+
+	// порт VDAC4, 05.12.2026: сохранение другой сборки не загружать (ReadGame отдал бы память игры и встал на
+	// ошибке, а записи уровней в нём роняли ESP). save/current уже перезаписан им — чистится, чтобы его записи
+	// уровней не прочитал и следующий переход
+	if (!SV_GameFileOurs ("current"))
+	{
+		Com_Printf ("Savegame %s is from another build of the game - not loaded.\n", Cmd_Argv(1));
+		SV_WipeSavegame ("current");
+		return;
+	}
 
 	SV_ReadServerFile ();
 

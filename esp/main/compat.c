@@ -131,12 +131,31 @@ char *q2_strdup (const char *s)
  * любого места — распаковкой с начала (бывает лишь в FS_filelength: конец и обратно).
  */
 #define ZRAW 4096u
+#define ZPACK_MAX (ZRAW + ZRAW / 128 + 8)  /* сжатый блок — не больше */
 typedef struct zblk_s
 {
 	struct zblk_s *next;
 	uint16_t       raw, plen;    /* байт файла и сжатых */
+	uint32_t       sd;           /* адрес сжатого блока в SDRAM ядра (0 — он в data[], в PSRAM) */
 	uint8_t        data[];
 } zblk_t;
+
+/*
+ * БЛОКИ — В SDRAM ЯДРА (02.12.2026). Пользователь: «В SDRAM ядра». Сохранения пройденных карт эпизода
+ * (save/current) копятся с каждой картой: после base1 и base2 — 147 КБ в куче PSRAM, и base3 не загрузилась
+ * («Hunk: no memory for 229248 bytes», игрок и Unreal NG с PSRAM как на плате). Теперь сжатый блок пишется в
+ * долгий кусок хранилища SDRAM (bz_front.c: BZ_StoreAllocKeep — смену режима экрана переживает), в PSRAM —
+ * только его заголовок (16 байт на 4 КБ файла). Нет места в SDRAM или ядро не читает её — блок в PSRAM, как
+ * раньше. Пишет и читает только задача игры (сервер Quake 2, evo_fs.c).
+ */
+uint32_t BZ_StoreAllocKeep (uint32_t bytes);
+void     BZ_StoreFreeKeep (uint32_t addr, uint32_t bytes);
+void     BZ_StoreWrite (uint32_t addr, const void *data, uint32_t bytes);
+void     BZ_StoreMark (void);
+void     BZ_StoreRead (uint32_t addr, void *dst, uint32_t bytes);
+extern void (*BZ_StoreKeepEnum) (void (*add) (uint32_t addr, uint32_t bytes));
+
+static uint8_t zio[(ZPACK_MAX + 3) & ~3u];   /* сжатый блок: запись (zflush) и чтение из SDRAM (zwindow) */
 
 typedef struct
 {
@@ -145,7 +164,8 @@ typedef struct
 	uint32_t size, cap;
 	int      packed;             /* 1 — сжатый: блоки zhead…ztail, data не нужен */
 	zblk_t  *zhead, *ztail;
-	uint32_t zbytes;             /* сжатых байт всего (журнал) */
+	uint32_t zbytes;             /* сжатых байт в PSRAM (журнал) */
+	uint32_t zsd;                /* …и в SDRAM ядра */
 } memfile_t;
 
 typedef struct
@@ -186,6 +206,18 @@ unsigned q2_memfile_bytes (int *count)
 			n++;
 		}
 	*count = n;
+	return bytes;
+}
+
+/* Сколько сжатых байт сохранений лежит в SDRAM ядра (отчёт о памяти). */
+unsigned q2_memfile_sdram (void)
+{
+	unsigned bytes = 0;
+	int      i;
+
+	for (i = 0; i < MEM_FILES; i++)
+		if (mem_files[i].name[0])
+			bytes += mem_files[i].zsd;
 	return bytes;
 }
 
@@ -283,35 +315,64 @@ static void zfree (memfile_t *m)
 	{
 		zblk_t *n = m->zhead->next;
 
+		if (m->zhead->sd)
+			BZ_StoreFreeKeep (m->zhead->sd, m->zhead->plen);
 		q2_free (m->zhead);
 		m->zhead = n;
 	}
 	m->ztail = NULL;
 	m->zbytes = 0;
+	m->zsd = 0;
+}
+
+/* Для bz_front.c (BZ_SetMode): все блоки сохранений в SDRAM ядра. */
+static void zkeep_enum (void (*add) (uint32_t addr, uint32_t bytes))
+{
+	int     i;
+	zblk_t *b;
+
+	for (i = 0; i < MEM_FILES; i++)
+		if (mem_files[i].name[0])
+			for (b = mem_files[i].zhead; b; b = b->next)
+				if (b->sd)
+					add (b->sd, b->plen);
 }
 
 /* Запись: накопленный блок zbuf — сжать в свой кусок в конце цепочки. 0 — места нет. */
 static int zflush (q2file_t *f)
 {
-	static uint8_t tmp[ZRAW + ZRAW / 128 + 8];
+	uint8_t   *tmp = zio;
 	memfile_t *m = f->mem;
 	zblk_t    *b;
-	uint32_t   plen;
+	uint32_t   plen, sd;
 
 	if (!f->zlen)
 		return 1;
 	plen = zpack (f->zbuf, f->zlen, tmp);
-	b = q2_malloc (sizeof(zblk_t) + plen);
+	sd = BZ_StoreAllocKeep (plen);
+	if (sd)
+	{
+		BZ_StoreKeepEnum = zkeep_enum;   /* смена режима экрана спросит, какие куски SDRAM наши */
+		b = q2_malloc (sizeof(zblk_t));
+		BZ_StoreWrite (sd, tmp, plen);   /* WRITE в буфер кадра: tmp свободен сразу */
+		BZ_StoreMark ();                 /* чтение (zwindow) дождётся, пока ядро запишет */
+		m->zsd += plen;
+	}
+	else
+	{
+		b = q2_malloc (sizeof(zblk_t) + plen);
+		memcpy (b->data, tmp, plen);
+		m->zbytes += plen;
+	}
 	b->next = NULL;
 	b->raw = (uint16_t)f->zlen;
 	b->plen = (uint16_t)plen;
-	memcpy (b->data, tmp, plen);
+	b->sd = sd;
 	if (m->ztail)
 		m->ztail->next = b;
 	else
 		m->zhead = b;
 	m->ztail = b;
-	m->zbytes += plen;
 	f->zbase += f->zlen;
 	f->zlen = 0;
 	return 1;
@@ -332,7 +393,13 @@ static int zwindow (q2file_t *f, uint32_t pos)
 	{
 		f->zbase += f->zlen;
 		f->zlen = f->zcur->raw;
-		zunpack (f->zcur->data, f->zcur->plen, f->zbuf);
+		if (f->zcur->sd)
+		{
+			BZ_StoreRead (f->zcur->sd, zio, ((uint32_t)f->zcur->plen + 3) & ~3u);   /* кусок кратен 32 */
+			zunpack (zio, f->zcur->plen, f->zbuf);
+		}
+		else
+			zunpack (f->zcur->data, f->zcur->plen, f->zbuf);
 		f->zcur = f->zcur->next;
 		if (pos < f->zbase + f->zlen)
 			return 1;

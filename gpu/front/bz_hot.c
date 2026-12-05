@@ -241,7 +241,11 @@ static lment_t *lm_get (msurface_t *surf, bzr fx, bzr fy)
 {
 	lment_t *e = &lmhash[lm_slot (surf)];
 	int      adj[MAXLIGHTMAPS], i, sw = (int)(fx * 1024 + 0.5f), sh = (int)(fy * 1024 + 0.5f);
+#ifdef MSURF_PACKED
+	int      dlit = surf->dlightbits != 0;   /* 03.12.2026: у грани ref_esp нет dlightframe (r_light.c, p06) */
+#else
 	int      dlit = surf->dlightframe == r_framecount;
+#endif
 	int      fits = 1;              /* все яркости влезают в 16 бит записи — иначе не кэшировать */
 	/* 28.11.2026: «+ 0.5f» вместо «+ 0.5» (double у ESP — программный): fx·1024 < 2^22 — сумма во float точна */
 

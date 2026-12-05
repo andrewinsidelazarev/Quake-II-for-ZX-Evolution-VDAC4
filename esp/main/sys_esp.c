@@ -315,6 +315,16 @@ static void *level_cm_alloc (int size)
 	return p;
 }
 
+/* CM_LevelFreeLastHook (cmodel.c, 03.12.2026): вернуть последний кусок области (строку сущностей карты после
+ * расстановки объектов). 1 — вернули; 0 — это не последний кусок (за ним уже что-то взяли) — остаётся. */
+static int level_cm_free_last (void *p)
+{
+	if (!level_owns (p) || (byte *)p != level_base + level_last || level_top || level_ntmp || hunk_open)
+		return 0;
+	level_used = level_last;
+	return 1;
+}
+
 /* CM_LevelResetHook (cmodel.c): таблицы прежней карты отданы — область снова с начала. Модели, что легли в остаток
  * области (Hunk_Begin, 28.11.2026), рендер сначала отдаёт: их память сейчас достанется новой карте. */
 void R_EspPurgeArea (const void *lo, const void *hi);   /* ref_esp (p06), r_model.c */
@@ -526,6 +536,16 @@ void q2_map_report (void)
 	              (unsigned)(mem_largest () >> 10), (unsigned)(level_used >> 10), (unsigned)(level_size >> 10),
 	              (unsigned)z_bytes >> 10, z_count, models >> 10, nmodels, (unsigned)(BZ_CmdBufBytes () >> 10),
 	              (unsigned)(BZ_StoreBytes () >> 10));
+	{
+		unsigned q2_memfile_bytes (int *count);                /* compat.c */
+		unsigned q2_memfile_sdram (void);
+		int      nfiles;
+		unsigned files = q2_memfile_bytes (&nfiles);
+
+		/* 02.12.2026: сохранения карт эпизода — в SDRAM ядра; в PSRAM должно остаться почти ничего */
+		q2_core->log ("q2: map: saved files %d: PSRAM %u KB, SDRAM %u KB (keep %u KB)", nfiles, files >> 10,
+		              q2_memfile_sdram () >> 10, (unsigned)(BZ_StoreKeepBytes () >> 10));
+	}
 	q2_core->log ("q2: map: models in the level area %u (since start)", level_models);
 }
 
@@ -573,6 +593,7 @@ void q2_level_init (void)
 	level_size = size;
 	level_used = level_last = level_peak = level_top = 0;
 	CM_LevelAllocHook = level_cm_alloc;
+	CM_LevelFreeLastHook = level_cm_free_last;
 	CM_LevelResetHook = level_reset;
 	CM_LevelScratchHook = level_cm_scratch;
 	CM_LevelScratchFreeHook = level_cm_scratch_free;
@@ -603,12 +624,14 @@ void q2_mem_report (const char *why)
 		              images >> 10, nimages, models >> 10, nmodels, (unsigned)(hunk_total >> 10),
 		              npurged, purged >> 10, (unsigned)(BZ_StoreBytes () >> 10));
 		unsigned q2_memfile_bytes (int *count);                    /* compat.c */
+		unsigned q2_memfile_sdram (void);
 		int      nfiles;
 		unsigned files = q2_memfile_bytes (&nfiles);
 
-		q2_core->log ("q2: level area %u/%u KB (peak %u); cmd buffers %u KB; files in memory %u KB/%d",
+		q2_core->log ("q2: level area %u/%u KB (peak %u); cmd buffers %u KB; files in memory %u KB/%d"
+		              " (+%u KB in SDRAM)",
 		              (unsigned)(level_used >> 10), (unsigned)(level_size >> 10), (unsigned)(level_peak >> 10),
-		              (unsigned)(BZ_CmdBufBytes () >> 10), files >> 10, nfiles);
+		              (unsigned)(BZ_CmdBufBytes () >> 10), files >> 10, nfiles, q2_memfile_sdram () >> 10);
 	}
 }
 

@@ -632,6 +632,11 @@ extern void	*(*CM_LevelScratchHook) (int size);	// порт VDAC4: времен�
 extern int	(*CM_LevelScratchFreeHook) (void *p);	// порт VDAC4: 1 — буфер был оттуда и отдан
 cplane_t	*CM_SharedPlanes (char *name, int count);	// порт VDAC4: таблицы карты для рендера ESP
 byte		*CM_SharedVisibility (char *name, int len);
+void		CM_FreeEntityString (void);	// порт VDAC4, 03.12.2026: место строки сущностей — назад
+extern int	(*CM_LevelFreeLastHook) (void *p);
+const byte	*CM_VisData (int offset);	// порт VDAC4, 03.12.2026: строка видимости (бывает в SDRAM ядра ESP)
+extern int	(*CM_VisStoreHook) (const byte *data, int bytes);
+extern const byte	*(*CM_VisReadHook) (int offset, int bytes);
 int			CM_Generation (void);	// порт VDAC4: растёт с каждой новой загруженной картой
 cmodel_t	*CM_InlineModel (char *name);	// *1, *2, etc
 

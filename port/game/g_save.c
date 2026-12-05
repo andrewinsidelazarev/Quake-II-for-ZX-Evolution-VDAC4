@@ -471,7 +471,7 @@ void WriteGame (char *filename, qboolean autosave)
 		gi.error ("Couldn't open %s", filename);
 
 	memset (str, 0, sizeof(str));
-	strcpy (str, __DATE__);
+	strcpy (str, Q2_SAVE_ID);	// порт VDAC4, 05.12.2026: метка сборки (q_shared.h), у id — __DATE__
 	fwrite (str, sizeof(str), 1, f);
 
 	game.autosaved = autosave;
@@ -497,10 +497,10 @@ void ReadGame (char *filename)
 		gi.error ("Couldn't open %s", filename);
 
 	fread (str, sizeof(str), 1, f);
-	if (strcmp (str, __DATE__))
+	if (strncmp (str, Q2_SAVE_ID, sizeof(str)))	// порт VDAC4, 05.12.2026: чужое — SV_Loadgame_f не пускает раньше
 	{
 		fclose (f);
-		gi.error ("Savegame from an older version.\n");
+		gi.error ("Savegame from another build of the game.\n");
 	}
 
 	g_edicts =  gi.TagMalloc (game.maxentities * sizeof(g_edicts[0]), TAG_GAME);

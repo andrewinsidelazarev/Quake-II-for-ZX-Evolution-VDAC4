@@ -101,6 +101,9 @@ ESP = {
          'int\tR_EspFrameBlocked (void);\n'
          '\n'
          'qboolean R_Init( void *hInstance, void *wndProc )\n{\n'),
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('\tinsubmodel = true;\n\tr_dlightframecount = r_framecount;\n',
+         '\tinsubmodel = true;\n\tR_EspDlightBegin ();\t// ref_esp, 03.12.2026: раз за кадр\n\tr_dlightframecount = r_framecount;\n'),
     ],
     'r_polyse.c': [
         # отрезки треугольника id (38 КБ стека) — в режиме команд не нужны: врезка выходит раньше
@@ -338,6 +341,8 @@ ESP = {
          'static int\tbsp_scratch_size;\n'
          'static int\tbsp_read;\t// сколько байт карты прочитано — для полосы загрузки (ri.LoadingProgress)\n'
          'static int\tbsp_total;\t// сколько всего прочитают lump-ы рендера (Mod_LumpScratch; 0 — длина файла)\n'
+         'static lump_t\t*bsp_wl;\t// lump, который читается окнами (Mod_Rec; NULL — lump целиком в памяти)\n'
+         'static int\tbsp_wfirst, bsp_wn;\t// окно: первая запись и сколько их в буфере\n'
          '\n'
          '// ref_esp (26.11.2026): полоса загрузки под LOADING — ход чтения файла карты\n'
          'static void Mod_BspProgress (int len)\n'
@@ -399,8 +404,8 @@ ESP = {
          '\tfor (i = 0 ; i < (int)(sizeof(read) / sizeof(read[0])) ; i++)\n'
          '\t{\n'
          '\t\tbsp_total += header->lumps[read[i]].filelen;\n'
-         '\t\tif (header->lumps[read[i]].filelen > size)\n'
-         '\t\t\tsize = header->lumps[read[i]].filelen;\n'
+         '\t// 02.12.2026: буфер не растёт до самого большого lump-а (base3: грани 183 КБ сверху области уровня —\n'
+         '\t// карте рендера не хватило места); lump больше буфера читается окнами (Mod_Rec)\n'
          '\t}\n'
          '\tbsp_scratch = Mod_TempAlloc (size);\n'
          '\tbsp_scratch_size = size;\n'
@@ -412,6 +417,26 @@ ESP = {
          '\tfseek (bsp_file, bsp_base + offset, SEEK_SET);\n'
          '\tFS_Read (bsp_scratch, len, bsp_file);\n'
          '\tMod_BspProgress (len);\n'
+         '}\n'
+         '\n'
+         '// ref_esp (02.12.2026): запись i lump-а l (size байт). Lump целиком в памяти — как у id; читается окнами\n'
+         '// (bsp_wl, Mod_Lump) — окно из записей с i-й в буфер lump-ов. Загрузчики id берут записи подряд.\n'
+         'static void *Mod_Rec (lump_t *l, int i, int size)\n'
+         '{\n'
+         '\tint\tn;\n'
+         '\n'
+         '\tif (bsp_wl != l)\n'
+         '\t\treturn mod_base + l->fileofs + i * size;\n'
+         '\tif (i < bsp_wfirst || i >= bsp_wfirst + bsp_wn)\n'
+         '\t{\n'
+         '\t\tn = bsp_scratch_size / size;\n'
+         '\t\tif (n > l->filelen / size - i)\n'
+         '\t\t\tn = l->filelen / size - i;\n'
+         '\t\tMod_LumpRead (l->fileofs + i * size, n * size);\n'
+         '\t\tbsp_wfirst = i;\n'
+         '\t\tbsp_wn = n;\n'
+         '\t}\n'
+         '\treturn bsp_scratch + (i - bsp_wfirst) * size;\n'
          '}\n'
          '\n'
          '// ref_esp: загрузчик id над одним lump-ом карты (у файла целиком — как у id)\n'
@@ -432,6 +457,16 @@ ESP = {
          '\t\tmod_base = whole;\n'
          '\t\treturn;\n'
          '\t}\n'
+         '\tif (bsp_scratch && load != Mod_LoadVisibility)\t// 02.12.2026: больше буфера — окнами (Mod_Rec)\n'
+         '\t{\n'
+         '\t\tbsp_wl = l;\n'
+         '\t\tbsp_wn = 0;\n'
+         '\t\tmod_base = bsp_scratch - l->fileofs;\n'
+         '\t\tload (l);\n'
+         '\t\tbsp_wl = NULL;\n'
+         '\t\tmod_base = whole;\n'
+         '\t\treturn;\n'
+         '\t}\n'
          '\tpart = FS_ReadPart (bsp_file, bsp_base, l->fileofs, l->filelen);\n'
          '\tMod_BspProgress (l->filelen);\n'
          '\tmod_base = part - l->fileofs;\n'
@@ -444,7 +479,7 @@ ESP = {
          '// но файл читается частями через буфер lump-ов: свет целиком — 0,6–1,5 МБ временного буфера\n'
          'static void Mod_LumpLighting (lump_t *l)\n'
          '{\n'
-         '\tint\t\ti, n, done, size, part;\n'
+         '\tint\t\ti, n, done, size, part, sd;\n'
          '\tbyte\t*in, *out;\n'
          '\n'
          '\tif (!bsp_file || !bsp_scratch)\n'
@@ -458,13 +493,20 @@ ESP = {
          '\t\treturn;\n'
          '\t}\n'
          '\tsize = l->filelen/3;\t\t\t\t// точек света (у id хвост меньше 3 байт тоже не читается)\n'
-         '\tloadmodel->lightdata = Hunk_Alloc (size);\n'
+         '\t// 02.12.2026: свет — в SDRAM ядра (BZ_LightBegin, bz_front.c): в PSRAM base3 не помещалась; образцы\n'
+         '\t// граней даёт кэш (BZ_LightSamples). Нет места в SDRAM — в hunk, как раньше.\n'
+         '\tloadmodel->lightdata = BZ_LightBegin (size);\n'
+         '\tsd = loadmodel->lightdata != NULL;\n'
+         '\tif (!sd)\n'
+         '\t\tloadmodel->lightdata = Hunk_Alloc (size);\n'
          '\tout = loadmodel->lightdata;\n'
-         '\tpart = bsp_scratch_size / 3 * 3;\t// часть — целыми точками (по 3 байта)\n'
+         '\tpart = bsp_scratch_size / 12 * 12;\t// часть — целыми точками (по 3 байта), в SDRAM — словами\n'
          '\tfor (done = 0 ; done < size * 3 ; done += n)\n'
          '\t{\n'
          '\t\tn = size * 3 - done < part ? size * 3 - done : part;\n'
          '\t\tMod_LumpRead (l->fileofs + done, n);\n'
+         '\t\tif (sd)\n'
+         '\t\t\tout = bsp_scratch;\t// на месте: точка i — из байт 3i…3i+2, а i ≤ 3i\n'
          '\t\tfor (i = 0, in = bsp_scratch ; i < n / 3 ; i++, in += 3, out++)\n'
          '\t\t{\n'
          '\t\t\tif (in[0] > in[1] && in[0] > in[2])\n'
@@ -474,7 +516,11 @@ ESP = {
          '\t\t\telse\n'
          '\t\t\t\t*out = in[2];\n'
          '\t\t}\n'
+         '\t\tif (sd)\n'
+         '\t\t\tBZ_LightWrite (done / 3, bsp_scratch, n / 3);\n'
          '\t}\n'
+         '\tif (sd)\n'
+         '\t\tBZ_LightEnd ();\n'
          '}\n'
          '\n'
          'void Mod_LoadBrushModel (model_t *mod, void *buffer)\n{\n'),
@@ -515,6 +561,7 @@ ESP = {
         ('\tMod_Lump (Mod_LoadVisibility, &header->lumps[LUMP_VISIBILITY]);\n',
          '\tloadmodel->vis = (dvis_t *)CM_SharedVisibility (loadmodel->name,\n'
          '\t\theader->lumps[LUMP_VISIBILITY].filelen);\t\t\t// ref_esp: общая с CM\n'
+         '\tr_cm_vis = loadmodel->vis;\t\t\t// 03.12.2026: её строки читает CM_VisData (бывают в SDRAM ядра)\n'
          '\tif (!loadmodel->vis)\n'
          '\t\tMod_Lump (Mod_LoadVisibility, &header->lumps[LUMP_VISIBILITY]);\n'
          '#ifdef BZ_ESP\t// ESP, 28.11.2026: общие ли плоскости и видимость с CM (в журнал ESP, не на экран)\n'
@@ -755,6 +802,68 @@ ESP = {
         ('\tmemcpy ((char *)pheader + pheader->ofs_skins, (char *)pinmodel + pheader->ofs_skins,\n',
          '\tif (pheader != pinmodel)\t// ref_esp: на месте копировать нечего\n'
          '\tmemcpy ((char *)pheader + pheader->ofs_skins, (char *)pinmodel + pheader->ofs_skins,\n'),
+        # 02.12.2026: lump-ы окнами (Mod_Rec) — запись i через окно буфера lump-ов; объявления света в SDRAM
+        ('\tloadmodel->numvertexes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numvertexes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numsubmodels = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numsubmodels = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numedges = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numedges = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numtexinfo = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numtexinfo = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numnodes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numnodes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numleafs = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numleafs = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numplanes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n',
+         '\tloadmodel->numplanes = count;\n\n\tfor ( i=0 ; i<count ; i++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, i, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\tloadmodel->numsurfaces = count;\n\n\tfor ( surfnum=0 ; surfnum<count ; surfnum++, in++, out++)\n\t{\n',
+         '\tloadmodel->numsurfaces = count;\n\n\tfor ( surfnum=0 ; surfnum<count ; surfnum++, in++, out++)\n\t{\n\t\tin = Mod_Rec (l, surfnum, sizeof(*in));\t// ref_esp, 02.12.2026: lump бывает окнами\n'),
+        ('\t\tj = LittleShort(in[i]);\n',
+         '\t\tj = LittleShort(*(short *)Mod_Rec (l, i, sizeof(*in)));\t// ref_esp, 02.12.2026: окнами\n'),
+        ('\t\tout[i] = LittleLong (in[i]);\n',
+         '\t\tout[i] = LittleLong (*(int *)Mod_Rec (l, i, sizeof(*in)));\t// ref_esp, 02.12.2026: окнами\n'),
+        ('void Mod_LoadBrushModel (model_t *mod, void *buffer);\n',
+         'void Mod_LoadBrushModel (model_t *mod, void *buffer);\nbyte\t*BZ_LightBegin (int bytes);\t// ref_esp, 02.12.2026: свет карты в SDRAM ядра (bz_front.c)\nvoid\tBZ_LightWrite (int offset, const void *data, int bytes);\nvoid\tBZ_LightEnd (void);\nstatic void\t*Mod_Rec (lump_t *l, int i, int size);\t// ref_esp, 02.12.2026: запись lump-а (окнами)\nconst byte\t*CM_VisData (int offset);\t// ref_esp, 03.12.2026: видимость карты в SDRAM ядра (cmodel.c)\nextern int\t(*CM_VisStoreHook) (const byte *data, int bytes);\nextern const byte\t*(*CM_VisReadHook) (int offset, int bytes);\nint\tBZ_VisStore (const byte *data, int bytes);\t// bz_front.c\nconst byte\t*BZ_VisRead (int offset, int bytes);\nstatic dvis_t\t*r_cm_vis;\t// видимость карты, общая с CM (Mod_LoadBrushModel)\n'),
+        # 03.12.2026: видимость карты в SDRAM ядра — крючки CM и строки PVS через CM_VisData
+        ('\tmemset (mod_novis, 0xff, sizeof(mod_novis));\n}\n',
+         '\tmemset (mod_novis, 0xff, sizeof(mod_novis));\n\tCM_VisStoreHook = BZ_VisStore;\t// ref_esp, 03.12.2026: видимость карты — в SDRAM ядра (cmodel.c, bz_front.c)\n\tCM_VisReadHook = BZ_VisRead;\n}\n'),
+        ('\treturn Mod_DecompressVis ( (byte *)model->vis + model->vis->bitofs[cluster][DVIS_PVS],\n',
+         '\tif (model->vis == r_cm_vis)\t// ref_esp, 03.12.2026: видимость общая с CM — строки бывают в SDRAM ядра\n\t\treturn Mod_DecompressVis ((byte *)CM_VisData (model->vis->bitofs[cluster][DVIS_PVS]), model);\n\treturn Mod_DecompressVis ( (byte *)model->vis + model->vis->bitofs[cluster][DVIS_PVS],\n'),
+    ],
+    'r_light.c': [
+        # 02.12.2026: образцы света граней — через кэш (свет карты в SDRAM ядра, bz_front.c)
+        ('\t\tdt >>= 4;\n\n\t\tlightmap = surf->samples;\n',
+         '\t\tdt >>= 4;\n\n\t\tlightmap = R_EspSamples (surf);\t// ref_esp, 02.12.2026: свет карты — в SDRAM ядра\n'),
+        ('// add all the lightmaps\n\tlightmap = surf->samples;\n',
+         '// add all the lightmaps\n\tlightmap = R_EspSamples (surf);\t// ref_esp, 02.12.2026: свет карты — в SDRAM ядра\n'),
+        ('int RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)\n',
+         'const byte *BZ_LightSamples (const byte *samples, int bytes);\t// bz_front.c\n\n// ref_esp (02.12.2026): образцы света грани (все стили) — из кэша, если свет карты в SDRAM ядра\nstatic byte *R_EspSamples (msurface_t *surf)\n{\n\tint\tmaps, size = ((surf->extents[0]>>4)+1) * ((surf->extents[1]>>4)+1);\n\n\tif (!surf->samples)\n\t\treturn NULL;\n\tfor (maps = 0 ; maps < MAXLIGHTMAPS && surf->styles[maps] != 255 ; maps++)\n\t\t;\n\treturn (byte *)BZ_LightSamples (surf->samples, size * maps);\n}\n\nint RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)\n'),
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('\t\tif (surf->dlightframe != r_dlightframecount)\n\t\t{\n\t\t\tsurf->dlightbits = 0;\n\t\t\tsurf->dlightframe = r_dlightframecount;\n\t\t}\n\t\tsurf->dlightbits |= bit;\n',
+         '\t\tif (!surf->dlightbits)\t// ref_esp, 03.12.2026: впервые за кадр — в список (сброс — R_EspDlightBegin)\n\t\t\tR_EspDlightMark (surf);\n\t\tsurf->dlightbits |= bit;\n'),
+        ('\tr_dlightframecount = r_framecount;\n\tfor (i=0, l = r_newrefdef.dlights',
+         '\tR_EspDlightBegin ();\t\t// ref_esp, 03.12.2026: биты вспышек прошлого кадра — сброс\n\tr_dlightframecount = r_framecount;\n\tfor (i=0, l = r_newrefdef.dlights'),
+        ('// add all the dynamic lights\n\tif (surf->dlightframe == r_framecount)\n',
+         '// add all the dynamic lights\n\tif (surf->dlightbits)\t// ref_esp, 03.12.2026: вспышки этого кадра\n'),
+        ('int RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)\n',
+         '/*\n * ref_esp (03.12.2026): у грани нет dlightframe (msurface_t 52 → 40 байт). Грани, отмеченные вспышками за кадр,\n * копятся в списке; в начале следующего кадра (R_EspDlightBegin — раз за кадр) их биты обнуляются. Список\n * переполнен — обнуляются все грани мира. Новая регистрация (смена карты) — список прошлой карты не трогается.\n */\n#define R_DLIT_MAX 2048\nstatic msurface_t\t*r_dlit[R_DLIT_MAX];\nstatic int\tr_dlit_n, r_dlit_over, r_dlit_frame = -1, r_dlit_reg = -1;\nextern int\tregistration_sequence;\n\nvoid R_EspDlightMark (msurface_t *surf)\n{\n\tif (r_dlit_reg != registration_sequence)\t// карта другая — прежний список не наш\n\t{\n\t\tr_dlit_reg = registration_sequence;\n\t\tr_dlit_n = r_dlit_over = 0;\n\t}\n\tif (r_dlit_n < R_DLIT_MAX)\n\t\tr_dlit[r_dlit_n++] = surf;\n\telse\n\t\tr_dlit_over = 1;\n}\n\nvoid R_EspDlightBegin (void)\n{\n\tint\ti;\n\n\tif (r_dlit_frame == r_framecount)\n\t\treturn;\n\tr_dlit_frame = r_framecount;\n\tif (r_dlit_reg == registration_sequence)\n\t{\n\t\tif (r_dlit_over && r_worldmodel)\n\t\t\tfor (i = 0 ; i < r_worldmodel->numsurfaces ; i++)\n\t\t\t\tr_worldmodel->surfaces[i].dlightbits = 0;\n\t\telse\n\t\t\tfor (i = 0 ; i < r_dlit_n ; i++)\n\t\t\t\tr_dlit[i]->dlightbits = 0;\n\t}\n\tr_dlit_n = r_dlit_over = 0;\n}\n\nint RecursiveLightPoint (mnode_t *node, vec3_t start, vec3_t end)\n'),
+    ],
+    'r_local.h': [
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('extern msurface_t *r_alpha_surfaces;\n',
+         '#define R_ALPHA_MAX 2048\t// ref_esp, 03.12.2026: прозрачные грани кадра — массив (был список через грань)\nextern msurface_t *r_alpha_surfaces[R_ALPHA_MAX];\nextern int r_alpha_count;\nvoid R_EspAlphaAdd (msurface_t *s);\nvoid R_EspDlightBegin (void);\t// r_light.c: биты вспышек прошлого кадра — сброс (раз за кадр)\nvoid R_EspDlightMark (msurface_t *surf);\n'),
+    ],
+    'r_poly.c': [
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('msurface_t *r_alpha_surfaces;\n',
+         'msurface_t *r_alpha_surfaces[R_ALPHA_MAX];\t// ref_esp, 03.12.2026: массив вместо списка через грань\nint r_alpha_count;\n\nvoid R_EspAlphaAdd (msurface_t *s)\n{\n\tif (r_alpha_count < R_ALPHA_MAX)\n\t\tr_alpha_surfaces[r_alpha_count++] = s;\n}\n'),
+        ('\tmsurface_t *s = r_alpha_surfaces;\n\n\tif (bz_pass)\n',
+         '\tmsurface_t *s;\n\tint\t\tk;\n\n\tif (bz_pass)\n'),
+        ('\twhile ( s )\n\t{\n\t\tR_BuildPolygonFromSurface( s );\n',
+         '\tfor (k = r_alpha_count - 1 ; k >= 0 ; k--)\t// ref_esp: в том же порядке, что список id (последняя — первой)\n\t{\n\t\ts = r_alpha_surfaces[k];\n\t\tR_BuildPolygonFromSurface( s );\n'),
+        ('\n\t\ts = s->nextalphasurface;\n\t}\n\t\n\tr_alpha_surfaces = NULL;\n',
+         '\n\t}\n\t\n\tr_alpha_count = 0;\n'),
     ],
     'r_alias.c': [
         # кадры md2 — группами по 64 КБ (md2_load, r_model.c): их адреса в таблице, а не подряд за треугольниками
@@ -811,6 +920,11 @@ ESP = {
         ('// surface generation data\n\tstruct surfcache_s\t*cachespots[MIPLEVELS];\n',
          '// surface generation data\n'
          '\t// ref_esp: cachespots (кэш поверхностей id, 4 указателя) убран — свет и текстуру сводит ядро Tang\n'),
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('\tint\t\t\tdlightframe;\n\tint\t\t\tdlightbits;\n\n\tmplane_t\t*plane;\n\tint\t\t\tflags;\n\n\tint\t\t\tfirstedge;\t// look up in model->surfedges[], negative numbers\n\tint\t\t\tnumedges;\t// are backwards edges\n',
+         '\t// ref_esp (03.12.2026): грань 52 → 40 байт — тяжёлые карты (bunk1, city3) не помещались в PSRAM ESP.\n\t// dlightframe убран: биты вспышек сбрасывает R_EspDlightBegin по списку отмеченных за кадр (r_light.c);\n\t// flags и numedges — short; nextalphasurface убран: прозрачные грани кадра — массив (r_poly.c)\n\tint\t\t\tdlightbits;\t// не 0 — на грани вспышки этого кадра\n\n\tmplane_t\t*plane;\n\tshort\t\tflags;\n\tshort\t\tnumedges;\t// are backwards edges\n\n\tint\t\t\tfirstedge;\t// look up in model->surfedges[], negative numbers\n'),
+        ('\n\tstruct msurface_s *nextalphasurface;\n} msurface_t;\n',
+         '\n} msurface_t;\n#define MSURF_PACKED 1\t// ref_esp: у грани нет dlightframe и nextalphasurface (bz_front.c, bz_hot.c)\n'),
     ],
     'r_rast.c': [
         # небо: у рёбер коробки неба поля кэша больше нет
@@ -837,6 +951,11 @@ ESP = {
          '#if 0\t// ref_esp: рёбра растеризатора id (и их кэш cachededgeoffset) не порождаются\n'),
         ('\tsurface_p++;\n}\n\n\n/*\n================\nR_RenderBmodelFace\n',
          '\tsurface_p++;\n#endif\t// ref_esp\n}\n\n\n/*\n================\nR_RenderBmodelFace\n'),
+        # ESP, 03.12.2026: грань 52 → 40 байт (bunk1 — 11,5 тыс. граней)
+        ('\t\tfa->nextalphasurface = r_alpha_surfaces;\n\t\tr_alpha_surfaces = fa;\n',
+         '\t\tR_EspAlphaAdd (fa);\t// ref_esp, 03.12.2026: массив прозрачных граней\n'),
+        ('\t\tpsurf->nextalphasurface = r_alpha_surfaces;\n\t\tr_alpha_surfaces = psurf;\n',
+         '\t\tR_EspAlphaAdd (psurf);\t// ref_esp, 03.12.2026: массив прозрачных граней\n'),
     ],
     'r_surf.c': [
         # кэш поверхностей id: в ref_esp его не зовут (R_ScanEdges нет, прозрачное — BZ_AlphaSurfaces;

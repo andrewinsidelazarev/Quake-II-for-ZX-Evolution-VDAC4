@@ -625,6 +625,32 @@ void bz_link_report (int frames)
 		              (unsigned)((wait - wait0) / frames), (unsigned)((wait - wait0) * 10u / frames % 10u),
 		              (unsigned)((reads - reads0) / frames), (unsigned)((reads - reads0) * 10u / frames % 10u),
 		              (unsigned)((rbytes - rbytes0) / frames));
+	/* 02.12.2026: кэш света карты в SDRAM (bz_front.c BZ_LightSamples) — промахи за кадр читают SDRAM */
+	if (frames > 0)
+	{
+		void     BZ_LightStats (uint32_t *miss, uint32_t *hit);
+		uint32_t miss, hit;
+
+		BZ_LightStats (&miss, &hit);
+		q2_core->log ("q2: light cache per frame: miss %u.%u, hit %u", (unsigned)(miss / (uint32_t)frames),
+		              (unsigned)(miss * 10u / (uint32_t)frames % 10u), (unsigned)(hit / (uint32_t)frames));
+		{
+			void BZ_VisStats (uint32_t *miss, uint32_t *hit);   /* 03.12.2026: видимость карты в SDRAM */
+
+			BZ_VisStats (&miss, &hit);
+			q2_core->log ("q2: vis cache per frame: miss %u.%u, hit %u", (unsigned)(miss / (uint32_t)frames),
+			              (unsigned)(miss * 10u / (uint32_t)frames % 10u), (unsigned)(hit / (uint32_t)frames));
+		}
+		{
+			void     BZ_SdramStats (uint32_t *store_kb, uint32_t *keep_kb, uint32_t *tex_kb, uint32_t *evicts);
+			uint32_t st, kp, tx, ev;   /* 03.12.2026: плата, base3 — текстуры каждый кадр заново */
+
+			BZ_SdramStats (&st, &kp, &tx, &ev);
+			q2_core->log ("q2: SDRAM store %u KB (keep %u), textures %u KB, tex evictions per frame %u.%u",
+			              (unsigned)st, (unsigned)kp, (unsigned)tx, (unsigned)(ev / (uint32_t)frames),
+			              (unsigned)(ev * 10u / (uint32_t)frames % 10u));
+		}
+	}
 	/* 26.11.2026: время задачи LINK по частям (мс за кадр) и скорость самой передачи (слов в мс внутри link_burst) */
 	if (frames > 0)
 	{
@@ -699,15 +725,25 @@ void bz_link_diag_frame (uint32_t fb0, uint32_t fb1, uint32_t stride, int menu)
 }
 
 /* Чтение SDRAM с замером (Q2M_LREAD) */
+/* 03.12.2026: замок на чтение целиком. Плата: «враги мигают». Чтение — это несколько вызовов LINK (RD_ADDR, RD_LEN,
+ * STATUS, окно), прошивка запирает только каждый вызов. Читают обе стороны: игра на ядре 1 (звук, свет мира,
+ * видимость) и задача LINK на ядре 0 (кадры md2 и, с 02.12, свет моделей — R_LightPoint). Два чтения вперемешку
+ * перебивают друг другу RD_ADDR — одно из них получает чужие байты. */
+static void *rd_mutex;
+
 int bz_link_read (uint32_t addr, void *dst, uint32_t bytes)
 {
 	int r;
 
+	if (rd_mutex)
+		q2_core->mutex_lock (rd_mutex);
 	Q2M_BEGIN (Q2M_LREAD);
 	rd_active = 1;                      /* задача LINK новую пачку не начнёт (link_send) */
 	r = link_read_sdram (addr, dst, bytes);
 	rd_active = 0;
 	Q2M_END (Q2M_LREAD);
+	if (rd_mutex)
+		q2_core->mutex_unlock (rd_mutex);
 	return r;
 }
 
@@ -1039,6 +1075,8 @@ int bz_link_send_async (const uint32_t *words, uint32_t count)
 		sink_lock = q2_core->signal_create ();
 		if (sink_lock)
 			q2_core->signal_give (sink_lock);   /* замок свободен */
+		if (!rd_mutex)
+			rd_mutex = q2_core->mutex_create ();   /* чтения SDRAM — по одному (bz_link_read, 03.12.2026) */
 		join_helping = 0;
 		tx_quit = tx_err = 0;
 		tq_put = tq_done = 0;

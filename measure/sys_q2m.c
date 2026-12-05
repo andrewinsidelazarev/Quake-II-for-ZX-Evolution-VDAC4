@@ -234,6 +234,18 @@ static void Q2M_JsonString (FILE *f, const char *s)
 	fputc ('"', f);
 }
 
+/* 05.12.2026: «q2m_inv» — инвентарь клиента (его шлёт сервер по «inven») в журнал консоли: проверка переноса оружия на следующий уровень */
+static void Q2M_Inv_f (void)
+{
+	int i;
+
+	Com_Printf ("INV:");
+	for (i = 0; i < MAX_ITEMS; i++)
+		if (cl.inventory[i])
+			Com_Printf (" %s=%d", cl.configstrings[CS_ITEMS + i], cl.inventory[i]);
+	Com_Printf ("\n");
+}
+
 /* Консольная команда «q2m_stats <имя>»: строка JSON с памятью движка на этой карте. */
 static void Q2M_Stats_f (void)
 {
@@ -370,10 +382,19 @@ static int Q2M_Scenario (int frame)
 				return 0;
 			}
 		}
-		else if (!Q2M_InGame () || Com_ServerState () == 0)
+		/* 05.12.2026: Q2M_KEEP=1 — смена карты (gamemap в Q2M_CMD) прогон не кончает: конец — по Q2M_STOP_AT
+		 * (проверка переноса инвентаря на следующий уровень) */
+		else if ((!Q2M_InGame () || Com_ServerState () == 0) && !getenv ("Q2M_KEEP"))
 		{
 			sc_measuring = 0;
 			return 0;	/* демо кончилось: сервер погашен, клиент отключён */
+		}
+		else if (!Q2M_InGame ())
+		{
+			static int keep_frames;
+
+			if (++keep_frames > 3000)
+				return 0;	/* Q2M_KEEP: новая карта так и не пошла */
 		}
 		else
 		{
@@ -559,6 +580,7 @@ int main (int argc, char **argv)
 		SCR_TitleReady ();
 	}
 	Cmd_AddCommand ("q2m_stats", Q2M_Stats_f);
+	Cmd_AddCommand ("q2m_inv", Q2M_Inv_f);
 	q2m_frame_cvar = Cvar_Get ("q2m_frame", "0", 0);
 
 	fprintf (q2m_frames, "frame,sim_ms,measuring,state,total_us,sv_us,game_us,cl_us,scr_us,rf_us,snd_us,edicts\n");

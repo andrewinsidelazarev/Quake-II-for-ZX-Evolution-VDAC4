@@ -59,6 +59,16 @@ typedef enum {false, true}	qboolean;
 #define NULL ((void *)0)
 #endif
 
+/*
+ * Порт VDAC4 (05.12.2026): метка сборки в сохранениях (до 15 знаков). В файлах сохранения id — смещения кода и
+ * данных игры внутри модуля; после пересборки Q2.ELF они другие, и чужое сохранение роняло ESP (плата: возврат
+ * на base2 после загрузки сохранения с записью уровня от прошлой сборки — LoadProhibited). Сборка ESP задаёт
+ * метку хешем исходников (esp/main/CMakeLists.txt); у остальных — дата сборки, как было у id.
+ */
+#ifndef Q2_SAVE_ID
+#define Q2_SAVE_ID __DATE__
+#endif
+
 
 // angle indexes
 #define	PITCH				0		// up / down

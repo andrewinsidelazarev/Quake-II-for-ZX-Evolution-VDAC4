@@ -267,6 +267,7 @@ void SV_ExecuteClientMessage (client_t *cl);
 // sv_ccmds.c
 //
 void SV_ReadLevelFile (void);
+qboolean SV_LevelFileOurs (void);	// порт VDAC4, 05.12.2026: запись уровня сделана этой сборкой (sv_ccmds.c)
 void SV_Status_f (void);
 
 //

@@ -71,3 +71,27 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE C_ONLY NDEBUG GAME_HARD_LINK
 # -fno-common: одноимённые глобальные переменные частей — ошибка связывания, а не тихое слияние
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu11 -O2 -fno-strict-aliasing -fwrapv -fno-common
                        -fstack-usage)
+
+# Метка сборки в сохранениях (05.12.2026, port/game/q_shared.h: Q2_SAVE_ID) — хеш исходников модуля. В файлах
+# сохранения id — смещения кода и данных игры внутри модуля: после пересборки они другие, и чужое сохранение
+# роняло ESP (плата: возврат на base2 с записью уровня от прошлой сборки). Те же исходники — та же метка, и
+# сохранения годны; любая правка — другая метка, и чужие сохранения не читаются (sv_ccmds.c). Считается при
+# настройке (build.ps1 делает reconfigure каждый раз); ключ — только двум файлам сохранений.
+file(GLOB_RECURSE Q2_ID_HDR "${Q2}/*.h" "${GEN}/*.h" "${CMAKE_CURRENT_LIST_DIR}/*.h" "${Q2_ROOT}/gpu/front/*.h")
+set(Q2_ID_SRC ${ENGINE} ${GAME} ${REF} ${Q2_ID_HDR} "${Q2_ROOT}/measure/q2m.h" "${CMAKE_CURRENT_LIST_FILE}"
+    "${CMAKE_CURRENT_LIST_DIR}/compat.c")
+foreach(f IN LISTS PLATFORM)
+    list(APPEND Q2_ID_SRC "${CMAKE_CURRENT_LIST_DIR}/${f}")
+endforeach()
+list(REMOVE_DUPLICATES Q2_ID_SRC)
+list(SORT Q2_ID_SRC)
+set(Q2_ID_SUMS "")
+foreach(f IN LISTS Q2_ID_SRC)
+    file(SHA1 "${f}" h)
+    string(APPEND Q2_ID_SUMS "${h}")
+endforeach()
+string(SHA1 Q2_ID "${Q2_ID_SUMS}")
+string(SUBSTRING "${Q2_ID}" 0 15 Q2_ID)
+message(STATUS "Q2: метка сохранений ${Q2_ID}")
+set_source_files_properties("${Q2}/game/g_save.c" "${Q2}/server/sv_ccmds.c" PROPERTIES
+    COMPILE_DEFINITIONS "Q2_SAVE_ID=\"${Q2_ID}\"")

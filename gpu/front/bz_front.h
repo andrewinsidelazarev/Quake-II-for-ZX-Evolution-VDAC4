@@ -52,7 +52,17 @@ void        BZ_StoreMarkModel (void);                           /* то же п�
 void        BZ_StoreRead (uint32_t addr, void *dst, uint32_t bytes);   /* звук: адрес кратен 4 */
 uint32_t    BZ_StoreGeneration (void);                          /* раскладка SDRAM (звук — перечитать) */
 uint32_t    BZ_StoreBytes (void);
-uint32_t    BZ_CmdBufBytes (void);                              /* байт в буферах команд кадра и неба */
+uint32_t    BZ_StoreAllocKeep (uint32_t bytes);                 /* долгий кусок: смену режима переживает (сохранения карт, compat.c) */
+void        BZ_StoreFreeKeep (uint32_t addr, uint32_t bytes);
+uint32_t    BZ_StoreKeepBytes (void);
+byte       *BZ_LightBegin (int bytes);                          /* свет карты в SDRAM ядра (p06 Mod_LumpLighting) */
+void        BZ_LightWrite (int offset, const void *data, int bytes);
+void        BZ_LightEnd (void);
+void        BZ_LightFree (void);
+const byte *BZ_LightSamples (const byte *samples, int bytes);  /* образцы грани — из кэша (r_light.c, p06) */
+void        BZ_LightStats (uint32_t *miss, uint32_t *hit);
+extern void (*BZ_StoreKeepEnum) (void (*add) (uint32_t addr, uint32_t bytes));   /* кто держит долгие куски */
+uint32_t    BZ_CmdBufBytes (void);                             /* байт в буферах команд кадра и неба */
 const void *BZ_Md2Frame (uint32_t id, int frame, uint32_t addr, int size);
 
 int  BZ_Enabled (void);

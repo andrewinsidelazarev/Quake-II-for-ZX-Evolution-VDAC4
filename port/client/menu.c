@@ -84,8 +84,11 @@ void M_PushMenu ( void (*draw) (void), const char *(*key) (int k) )
 {
 	int		i;
 
+	// порт VDAC4 (03.12.2026): у заставочного демо (cl.attractloop) паузы нет. Плата: клавиша, нажатая, пока демо
+	// грузит карту (~20 с), открывала меню и ставила паузу — первый кадр демо не приходил, плашка LOADING не
+	// снималась (cl_scrn.c ждёт до 10 мин), меню не рисовалось: «висит». Демо на паузе и не нужно.
 	if (Cvar_VariableValue ("maxclients") == 1 
-		&& Com_ServerState ())
+		&& Com_ServerState () && !cl.attractloop)
 		Cvar_Set ("paused", "1");
 
 	// if this menu is already present, drop back to that level

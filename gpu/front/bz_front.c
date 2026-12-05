@@ -658,6 +658,8 @@ static int image_id (image_t *img)
 	return img->bz_id;
 }
 
+static uint32_t tex_evict_total;   /* вытеснений страниц текстур всего (журнал, BZ_SdramStats; 03.12.2026) */
+
 static void tex_flush (void)
 {
 	memset (texhash, 0, sizeof(texhash));
@@ -666,6 +668,7 @@ static void tex_flush (void)
 	tex_next = mapa.tex;
 	tex_count = 0;
 	fs.tex_flushes++;
+	tex_evict_total++;
 }
 
 static uint32_t tex_page_base (int p)
@@ -726,6 +729,7 @@ static void tex_evict (int p)
 			top = tex_page_base (q) + tex_fill[q];
 	tex_next = top;
 	fs.tex_flushes++;
+	tex_evict_total++;
 }
 
 /* Страница для новой текстуры: пустая, иначе — давно не нужная (освобождается). -1 — ни одной (не бывает:
@@ -1086,6 +1090,116 @@ void BZ_StoreFree (uint32_t addr, uint32_t bytes)
 	/* список полон — кусок потерян до смены режима экрана (на уровне моделей до ~60 и звуков до ~300 — 512 с запасом) */
 }
 
+/*
+ * ДОЛГИЕ КУСКИ ХРАНИЛИЩА (02.12.2026). Пользователь: «В SDRAM ядра». Игрок дошёл до третьей карты, и она не
+ * загрузилась; Unreal NG с PSRAM как на плате: base2 → base3 — «Hunk: no memory for 229248 bytes». Сохранения
+ * пройденных карт эпизода (save/current, compat.c) лежали в куче PSRAM (147 КБ после двух карт и растут с
+ * каждой), а куску карты base3 нужно было 223 КБ. Теперь их сжатые блоки — в хранилище SDRAM ядра.
+ * Такой кусок живёт, пока его не вернут (BZ_StoreFreeKeep): смена режима экрана (BZ_SetMode) опустошает
+ * хранилище, но долгие куски оставляет на месте — и в памяти ядра, и в списках (store_keep_restore).
+ */
+static uint32_t store_keep_bytes;  /* сколько байт держат долгие куски */
+static uint32_t light_sd, light_bytes;   /* свет карты в SDRAM ядра (BZ_LightBegin; 0 — нет) — тоже долгий кусок */
+static uint32_t vis_sd, vis_bytes;       /* видимость карты (BZ_VisStore, 03.12.2026) — тоже */
+/* 03.12.2026: MARK после записи света и видимости; ядро его прошло (…_ready) — промах кэша читает SDRAM сразу, без
+ * store_settle (тот шлёт недособранный буфер кадра и ждёт ядро; плата: «тормозит»). Записи звука после этого MARK
+ * этих байт не касаются. */
+static uint32_t light_mark, vis_mark;
+static int      light_ready, vis_ready;
+
+/* Кто держит долгие куски (compat.c): перечисляет их add (адрес, длина как у BZ_StoreAllocKeep). Списка здесь
+ * нет — адреса блоков и так лежат в заголовках сохранений; нужен он только при смене режима экрана. */
+void (*BZ_StoreKeepEnum) (void (*add) (uint32_t addr, uint32_t bytes));
+
+/* Долгий кусок на bytes байт (адрес кратен 32) или 0 — места нет (тогда данные — в PSRAM, как раньше). */
+uint32_t BZ_StoreAllocKeep (uint32_t bytes)
+{
+	uint32_t a = BZ_StoreAlloc (bytes);
+
+	if (a)
+		store_keep_bytes += (bytes + STORE_ALIGN - 1) & ~(STORE_ALIGN - 1);
+	return a;
+}
+
+void BZ_StoreFreeKeep (uint32_t addr, uint32_t bytes)
+{
+	if (!addr)
+		return;
+	store_keep_bytes -= (bytes + STORE_ALIGN - 1) & ~(STORE_ALIGN - 1);
+	BZ_StoreFree (addr, bytes);
+}
+
+uint32_t BZ_StoreKeepBytes (void)
+{
+	return store_keep_bytes;
+}
+
+/* store_keep_restore: проход 1 — нижний долгий кусок; проход 2 — вырезать каждый из свободного места. */
+static void keep_low (uint32_t addr, uint32_t bytes)
+{
+	(void)bytes;
+	if (addr < store_lo)
+		store_lo = addr;
+}
+
+static void keep_claim (uint32_t addr, uint32_t bytes)
+{
+	uint32_t size = (bytes + STORE_ALIGN - 1) & ~(STORE_ALIGN - 1), end = addr + size;
+	int      i;
+
+	store_bytes += size;
+	store_span_add (addr, bytes);
+	for (i = 0; i < store_nfree; i++)
+		if (addr >= store_free[i].addr && end <= store_free[i].addr + store_free[i].size)
+		{
+			uint32_t f0 = store_free[i].addr, f1 = f0 + store_free[i].size;
+
+			store_free[i] = store_free[--store_nfree];
+			if (addr > f0 && store_nfree < STORE_FREE_N)
+			{
+				store_free[store_nfree].addr = f0;
+				store_free[store_nfree].size = addr - f0;
+				store_nfree++;
+			}
+			if (f1 > end && store_nfree < STORE_FREE_N)
+			{
+				store_free[store_nfree].addr = end;
+				store_free[store_nfree].size = f1 - end;
+				store_nfree++;
+			}
+			return;                 /* список полон — остаток потерян до следующей смены режима */
+		}
+}
+
+/* BZ_SetMode: хранилище опустошено — вернуть в него долгие куски. Граница хранилища — у нижнего из них,
+ * промежутки между ними — свободные куски. */
+static void store_keep_restore (void)
+{
+	if (!store_keep_bytes)
+		return;
+	if (BZ_StoreKeepEnum)
+		BZ_StoreKeepEnum (keep_low);
+	if (light_sd)
+		keep_low (light_sd, light_bytes);
+	if (vis_sd)
+		keep_low (vis_sd, vis_bytes);
+	if (store_lo < BZ_MEM)
+	{
+		store_free[0].addr = store_lo;
+		store_free[0].size = BZ_MEM - store_lo;
+		store_nfree = 1;
+	}
+	if (BZ_StoreKeepEnum)
+		BZ_StoreKeepEnum (keep_claim);
+	if (light_sd)
+		keep_claim (light_sd, light_bytes);
+	if (vis_sd)
+		keep_claim (vis_sd, vis_bytes);
+	if (store_lo < mapa.tex + STORE_RESERVE)
+		ri.Con_Printf (PRINT_ALL, "bz: saved levels in SDRAM down to %06x, textures get less room\n",
+		               (unsigned)store_lo);
+}
+
 /* Записать bytes байт в хранилище: команда WRITE в буфер кадра — по порядку с загрузками текстур. */
 void BZ_StoreWrite (uint32_t addr, const void *data, uint32_t bytes)
 {
@@ -1213,6 +1327,220 @@ uint32_t BZ_StoreGeneration (void)
 	return store_gen;
 }
 
+/*
+ * СВЕТ КАРТЫ — В SDRAM ЯДРА (02.12.2026). Пользователь: «Свет в SDRAM + порции». base3 не помещалась в PSRAM
+ * ESP (Unreal NG с PSRAM как на плате, и сразу из демо): свет карты в hunk — 240–380 КБ (у точки — самый яркий
+ * из R, G, B; Mod_LumpLighting, p06). Теперь он — долгий кусок хранилища (смену режима переживает), а образцы
+ * грани (R_BuildLightMap — стили и вспышки, RecursiveLightPoint — свет моделей) даёт кэш: samples граней —
+ * «адреса» от LIGHT_BASE, BZ_LightSamples переводит их в кусок кольца в PSRAM. Кэш у каждой стороны свой
+ * (bz_ectx: игра — мир, задача LINK на ядре 0 — модели, R_LightPoint), чтения не пересекаются. Модели читают
+ * SDRAM без store_settle — поэтому после света MARK моделей (BZ_StoreMarkModel): BZ_EntBegin отдаст им кадр,
+ * только когда ядро записало свет.
+ */
+#define LIGHT_BASE   ((byte *)(uintptr_t)0x01000000u)   /* «адрес» начала света: туда не обращаются, только счёт */
+#define LCACHE_RING  (16u << 10)        /* кольцо образцов одной стороны: грань со всеми стилями — до 4 КБ */
+#define LCACHE_N     256                /* мест в таблице (по месту образцов в свете) */
+typedef struct
+{
+	uint32_t off, len;                  /* где образцы в свете и сколько байт просили (len 0 — пусто) */
+	uint32_t pos, s;                    /* где в кольце и сколько было выдано всего, когда легли */
+} lcent_t;
+typedef struct
+{
+	byte     ring[LCACHE_RING];
+	lcent_t  ent[LCACHE_N];
+	uint32_t total, pos;                /* выдано байт кольца всего (с пропусками в конце) и где сейчас */
+	uint32_t miss, hit;                 /* для журнала */
+} lcache_t;
+static lcache_t *lcache[2];
+static lcache_t *vcache;            /* видимость карты (только игра: сервер и R_MarkLeaves) */
+
+static void light_cache_reset (void)
+{
+	int k;
+
+	for (k = 0; k < 2; k++)
+		if (lcache[k])
+		{
+			memset (lcache[k]->ent, 0, sizeof(lcache[k]->ent));
+			lcache[k]->total = lcache[k]->pos = 0;
+		}
+}
+
+/* Кусок долгого блока SDRAM (sd, всего total байт) с места off, n байт — из кэша c; указатель годен до
+ * следующего вызова с этим кэшем. Свет (BZ_LightSamples) и видимость (BZ_VisRead). */
+static const byte *blob_get (lcache_t *c, uint32_t sd, uint32_t total, uint32_t off, uint32_t n, uint32_t mark,
+                             int *ready)
+{
+	lcent_t  *e = &c->ent[((off >> 2) * 2654435761u) >> 24 & (LCACHE_N - 1)];
+	uint32_t  a0, len;
+
+	if (e->len >= n && e->off == off && c->total - e->s <= LCACHE_RING)
+	{
+		c->hit++;
+		return c->ring + e->pos + (off & 3u);
+	}
+	c->miss++;
+	a0 = off & ~3u;
+	len = ((off + n + 3u) & ~3u) - a0;
+	if (off + n > total)
+		len = ((total + 3u) & ~3u) - a0;     /* хвост блока: кусок хранилища кратен 32 — читать можно */
+	if (len > LCACHE_RING)
+		ri.Sys_Error (ERR_FATAL, "bz: SDRAM piece %u bytes > cache ring", (unsigned)len);
+	if (c->pos + len > LCACHE_RING)     /* в конце кольца не влезает — с начала (total растёт на пропуск) */
+	{
+		c->total += LCACHE_RING - c->pos;
+		c->pos = 0;
+	}
+#ifdef BZ_ESP
+	if (!*ready && bz_link_mark_reached (mark))
+		*ready = 1;
+	if (*ready)
+	{
+		if (bz_link_read (sd + a0, c->ring + c->pos, len) != 0)
+			ri.Sys_Error (ERR_FATAL, "LINK: SDRAM read of the Q2 core failed");
+	}
+	else
+#else
+	(void)mark; (void)ready;
+#endif
+		store_read (sd + a0, c->ring + c->pos, len);
+	e->off = off;
+	e->len = n;
+	e->pos = c->pos;
+	e->s = c->total;
+	c->pos += len;
+	c->total += len;
+	return c->ring + e->pos + (off & 3u);
+}
+
+void BZ_LightFree (void)
+{
+	if (light_sd)
+		BZ_StoreFreeKeep (light_sd, light_bytes);
+	light_sd = light_bytes = 0;
+	light_cache_reset ();
+}
+
+/* Свет новой карты: bytes байт в SDRAM. LIGHT_BASE — его «адрес» для samples граней; NULL — места нет или
+ * кэша нет (тогда свет — в hunk, как раньше). Свет прошлой карты уходит здесь. */
+byte *BZ_LightBegin (int bytes)
+{
+	BZ_LightFree ();
+	if (bytes <= 0 || !lcache[0] || !lcache[1])
+		return NULL;
+	light_sd = BZ_StoreAllocKeep ((uint32_t)bytes);
+	if (!light_sd)
+		return NULL;
+	light_bytes = (uint32_t)bytes;
+	light_ready = 0;
+	return LIGHT_BASE;
+}
+
+/* Кусок света с места offset (кратен 4 — у записи в SDRAM слова). */
+void BZ_LightWrite (int offset, const void *data, int bytes)
+{
+	BZ_StoreWrite (light_sd + (uint32_t)offset, data, (uint32_t)bytes);
+}
+
+void BZ_LightEnd (void)
+{
+	BZ_StoreMarkModel ();
+	light_mark = store_mark;
+}
+
+/* Образцы грани: samples — из Mod_LoadFaces (LIGHT_BASE + место), bytes — все стили. Не свет в SDRAM —
+ * samples как есть. Указатель годен до следующего вызова этой стороны (кольцо может его затереть). */
+const byte *BZ_LightSamples (const byte *samples, int bytes)
+{
+	if (!light_sd || samples < LIGHT_BASE || samples >= LIGHT_BASE + light_bytes || bytes <= 0)
+		return samples;
+	return blob_get (lcache[bz_ectx ()], light_sd, light_bytes, (uint32_t)(samples - LIGHT_BASE), (uint32_t)bytes,
+	                 light_mark, &light_ready);
+}
+
+/*
+ * ВИДИМОСТЬ КАРТЫ — В SDRAM ЯДРА (03.12.2026). Пользователь: «Видимость в SDRAM». Модель столкновений
+ * (cmodel.c, CM_VisStoreHook/CM_VisReadHook — их ставит рендер) отдаёт сюда lump видимости целиком, у себя
+ * оставляет заголовок (смещения строк). Строки PVS/PHS читают сервер (кто кого видит, звук) и R_MarkLeaves —
+ * всё на стороне игры, поэтому кэш один (vcache). Записи — кусками по 16 КБ, потом MARK: чтение дождётся ядра.
+ */
+int BZ_VisStore (const byte *data, int bytes)
+{
+	int done, n;
+
+	if (vis_sd)
+		BZ_StoreFreeKeep (vis_sd, vis_bytes);
+	vis_sd = vis_bytes = 0;
+	if (vcache)
+	{
+		memset (vcache->ent, 0, sizeof(vcache->ent));
+		vcache->total = vcache->pos = 0;
+	}
+	if (bytes <= 0 || !vcache || !(vis_sd = BZ_StoreAllocKeep ((uint32_t)bytes)))
+	{
+		vis_sd = 0;
+		return 0;
+	}
+	vis_bytes = (uint32_t)bytes;
+	for (done = 0; done < bytes; done += n)
+	{
+		n = bytes - done < 16384 ? bytes - done : 16384;
+		BZ_StoreWrite (vis_sd + (uint32_t)done, data + done, (uint32_t)n);
+	}
+	BZ_StoreMark ();
+	vis_mark = store_mark;
+	vis_ready = 0;
+	return 1;
+}
+
+const byte *BZ_VisRead (int offset, int bytes)
+{
+	return blob_get (vcache, vis_sd, vis_bytes, (uint32_t)offset, (uint32_t)bytes, vis_mark, &vis_ready);
+}
+
+/* Кэш света (журнал раз в 5 с): промахи и попадания обеих сторон с прошлого раза. */
+void BZ_LightStats (uint32_t *miss, uint32_t *hit)
+{
+	int k;
+
+	*miss = *hit = 0;
+	for (k = 0; k < 2; k++)
+		if (lcache[k])
+		{
+			*miss += lcache[k]->miss;
+			*hit += lcache[k]->hit;
+			lcache[k]->miss = lcache[k]->hit = 0;
+		}
+}
+
+/* SDRAM ядра (журнал раз в 5 с, 03.12.2026; плата, base3: «тормозит очень сильно» — мир 1150 мс на кадр, в ядро
+ * 92 тыс. слов за кадр): хранилище всего и из него долгие куски, место текстур, вытеснений страниц текстур с прошлого
+ * раза (сторона игры). */
+void BZ_SdramStats (uint32_t *store_kb, uint32_t *keep_kb, uint32_t *tex_kb, uint32_t *evicts)
+{
+	static uint32_t last;
+	uint32_t        now = tex_evict_total;
+
+	*store_kb = store_bytes >> 10;
+	*keep_kb = store_keep_bytes >> 10;
+	*tex_kb = store_lo > mapa.tex ? (store_lo - mapa.tex) >> 10 : 0;
+	*evicts = now - last;
+	last = now;
+}
+
+/* Кэш видимости (журнал раз в 5 с) */
+void BZ_VisStats (uint32_t *miss, uint32_t *hit)
+{
+	*miss = *hit = 0;
+	if (vcache)
+	{
+		*miss = vcache->miss;
+		*hit = vcache->hit;
+		vcache->miss = vcache->hit = 0;
+	}
+}
+
 #ifndef BZ_ESP
 /* ПК: любая запись в SDRAM, кроме самого хранилища, задевшая живой кусок хранилища, — стоп с адресами и
  * видом записи (текстура, lightmap, прочее): так видно, кто затирает кадры md2. */
@@ -1330,7 +1658,11 @@ static lment_t *lm_build_body (msurface_t *surf, bzr fx, bzr fy)
 {
 	lment_t *e = &lmhash[lm_slot (surf)];
 	int      adj[MAXLIGHTMAPS], i, smax, tmax, sw = (int)(fx * 1024 + 0.5), sh = (int)(fy * 1024 + 0.5);
+#ifdef MSURF_PACKED
+	int      dlit = surf->dlightbits != 0;   /* 03.12.2026: у грани ref_esp нет dlightframe (r_light.c, p06) */
+#else
 	int      dlit = surf->dlightframe == r_framecount;
+#endif
 	/* клеток у грани id не больше 1024 (blocklights[1024] у R_BuildLightMap); растяжение до степени
 	 * двойки — не больше чем в 2 раза по стороне: 4 КБ хватает (было по 64 КБ — «диета» 23.11) */
 	static byte lux[4096], tmp[4096];
@@ -1619,9 +1951,22 @@ void BZ_AlphaSurfaces (void)
 	currentmodel = r_worldmodel;
 	r_pcurrentvertbase = r_worldmodel->vertexes;
 	VectorCopy (r_origin, modelorg);
+#ifdef MSURF_PACKED
+	{
+		int k;     /* 03.12.2026: прозрачные грани ref_esp — массив; порядок тот же, что у списка id */
+
+		for (k = r_alpha_count - 1; k >= 0; k--)
+		{
+			s = r_alpha_surfaces[k];
+			bzh.face (s, 15, (s->texinfo->flags & SURF_TRANS66) ? 66 : 33);
+		}
+		r_alpha_count = 0;
+	}
+#else
 	for (s = r_alpha_surfaces; s; s = s->nextalphasurface)
 		bzh.face (s, 15, (s->texinfo->flags & SURF_TRANS66) ? 66 : 33);
 	r_alpha_surfaces = NULL;
+#endif
 }
 
 /* ---------------------------------------------------------------- модели пачками (VBUF, STBUF, TRIS) */
@@ -2399,10 +2744,18 @@ void BZ_SetMode (int width, int height)
 #ifndef BZ_ESP
 	store_nspan = 0;
 #endif
+	store_keep_restore ();          /* сохранения карт (compat.c) — не в счёт «пусто» (02.12.2026) */
 	/* кольцо кадров md2 — сейчас, пока куча PSRAM сплошная (раньше — при первом кадре, после загрузки
 	 * карты: на плате 24.11 256 КБ одним куском тогда уже не нашлось) */
 	if (!md2_ring && BZ_StoreAvailable ())
 		md2_ring = malloc (MD2_RING);
+	/* кэш света карты (02.12.2026) — тоже сейчас, пока куча сплошная; нет его — свет в hunk, как раньше */
+	if (!lcache[0] && BZ_StoreAvailable ())
+	{
+		lcache[0] = calloc (1, sizeof(lcache_t));
+		lcache[1] = calloc (1, sizeof(lcache_t));
+		vcache = calloc (1, sizeof(lcache_t));     /* видимость карты (03.12.2026) */
+	}
 #ifndef BZ_ESP
 	/* копия кадра эталона id — только двойному проходу ref_bz на ПК (BZ_SaveSoft/BZ_RestoreSoft); у
 	 * ref_esp кадра id нет — на ESP эти 100 КБ PSRAM (424×240) не брать (плата 24.11: памяти не хватило) */

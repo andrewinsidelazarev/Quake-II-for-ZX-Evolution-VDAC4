@@ -64,6 +64,7 @@ int R_EspPurgeStale (void);
 void R_EspPurgeStats (int *count, unsigned *bytes);
 uint32_t BZ_StoreBytes (void);   /* bz_front.c: сколько байт хранилища в SDRAM ядра занято (кадры md2) */
 uint32_t BZ_CmdBufBytes (void);  /* bz_front.c: сколько PSRAM держат буферы команд кадра и неба */
+uint32_t BZ_StoreKeepBytes (void);   /* bz_front.c: долгие куски хранилища (сохранения карт, 02.12.2026) */
 void BZ_AllocCmdBuffers (void);  /* bz_front.c: буферы команд — после области уровня, до первой карты  */
 int BZ_EntRelease (void);       /* bz_front.c: отдать куче куски моделей на ядре 0 (1 — отданы) */
 int BZ_ReleaseSpare (void);      /* bz_front.c: отдать запасной буфер кадра (1 — отдан, 0 — нечего)    */
